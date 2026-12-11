@@ -2169,7 +2169,7 @@ async fn send_unsend(
             "[client->apple] sending unsend id={} on={} part={} to={:?}",
             inst.id, target_id, part, out.targets
         );
-        match send_and_confirm(im_client, &mut inst).await {
+        match send_and_confirm(im_client, &mut inst, false).await {
             Ok(()) => {
                 first_id.get_or_insert(inst.id);
             }
