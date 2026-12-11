@@ -1958,11 +1958,13 @@ async fn outgoing_conversation(
 }
 
 /// Sends `inst`, waiting at most SEND_CONFIRM_WAIT for every recipient device to confirm.
-async fn send_and_confirm(im_client: &IMClient, inst: &mut MessageInst) -> Result<()> {
-    let job = im_client
-        .send(inst)
-        .await
-        .map_err(|e| anyhow!("IMClient::send failed: {}", e))?;
+async fn send_and_confirm(im_client: &IMClient, inst: &mut MessageInst, has_attachments: bool) -> Result<()> {
+    let job = if has_attachments {
+        im_client.send_with_initial_timeout(inst, MEDIA_INITIAL_SEND_WAIT).await
+    } else {
+        im_client.send(inst).await
+    }
+    .map_err(|e| anyhow!("IMClient::send failed: {}", e))?;
 
     // rustpush keeps retrying devices that have not confirmed (an iPad or Mac that is off) for
     // minutes, but the phone gives up after 25 seconds and sends the text as SMS. Apple has the
@@ -2053,7 +2055,7 @@ async fn send_imessage(
         attachments.len(),
         voice
     );
-    send_and_confirm(im_client, &mut inst).await?;
+    send_and_confirm(im_client, &mut inst, !attachments.is_empty()).await?;
     Ok(inst.id)
 }
 
@@ -2103,7 +2105,7 @@ async fn send_reaction(
         "[client->apple] sending reaction id={} kind={} enable={} on={} to={:?}",
         inst.id, code, enable, target_id, out.targets
     );
-    send_and_confirm(im_client, &mut inst).await?;
+    send_and_confirm(im_client, &mut inst, false).await?;
     Ok(inst.id)
 }
 
@@ -2139,7 +2141,7 @@ async fn send_edit(
         "[client->apple] sending edit id={} on={} part={} to={:?}",
         inst.id, target_id, part, out.targets
     );
-    send_and_confirm(im_client, &mut inst).await?;
+    send_and_confirm(im_client, &mut inst, false).await?;
     Ok(inst.id)
 }
 
@@ -2345,6 +2347,9 @@ fn render_message(nm: &NormalMessage, media: &Arc<MediaStore>) -> (String, Vec<I
 
 /// How long a send waits for every recipient device to confirm (the phone waits 25 seconds).
 const SEND_CONFIRM_WAIT: Duration = Duration::from_secs(12);
+// Allow rustpush's first retry (after 60 s) to reuse the same message ID when Apple
+// accepted the push but did not confirm delivery. Do not extend sends with SMS fallback.
+const MEDIA_INITIAL_SEND_WAIT: Duration = Duration::from_secs(90);
 
 /// Which of `targets` can receive iMessage, through rustpush's lookup cache. An answer with no
 /// devices stays cached for an hour; Apple gives those while it throttles a new registration, so

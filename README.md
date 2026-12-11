@@ -186,6 +186,10 @@ Everything the server keeps lives next to `config.toml`. Keep these private and 
 | `state/` | Per-phone message queues, pending pairing code, and `apple_status.json` |
 | `state/media/` | Attachments (originals, previews and full-size copies), kept 30 days |
 
+After a photo or other attachment uploads, the bridge gives its iMessage send up to 90 seconds
+for initial delivery progress. That lets it retry an unconfirmed Apple push with the same message
+ID; it does not upload the file again or send it as carrier MMS. Text keeps its shorter deadline.
+
 Attachment handling can be tuned in `config.toml`:
 
 ```toml

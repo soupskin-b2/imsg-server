@@ -1,0 +1,77 @@
+diff --git a/src/aps.rs b/src/aps.rs
+index 1ac0478..b6d81c3 100644
+--- a/src/aps.rs
++++ b/src/aps.rs
+@@ -239,3 +239,4 @@ impl APSPackedEncoder {
+             if let Some(existing) = self.key_table.get_buf_idx(&attribute.id) {
+-                self.write_tagged_value(5, existing as u64, 0x20 | flags, writer)?;
++                // Cached key indices are fixed-width. Index 31 has no varint continuation.
++                writer.write_all(&[0x20 | flags | existing as u8])?;
+             } else {
+@@ -334,2 +335,26 @@ impl APSPackedEncoder {
+
++#[cfg(test)]
++#[test]
++fn packed_aps_round_trips_oldest_cached_key() {
++    let mut encoder = APSPackedEncoder::default();
++    let mut decoder = APSPackedDecoder::default();
++    let mut wire = Vec::new();
++    let attr = |i| APSPackedAttribute {
++        id: vec![b'k', i],
++        value: APSPackedValue::Int(7),
++        cached: false,
++    };
++    for i in 0..32 {
++        encoder.write_attr(attr(i), &mut wire).unwrap();
++    }
++    encoder.write_attr(attr(0), &mut wire).unwrap();
++    assert!(wire.ends_with(&[0x3f, 0x87]));
++    let mut wire = Cursor::new(wire.as_slice());
++    for i in 0..32 {
++        assert_eq!(decoder.read_attr(&mut wire).unwrap(), attr(i));
++    }
++    assert_eq!(decoder.read_attr(&mut wire).unwrap(), attr(0));
++    assert_eq!(wire.position(), wire.get_ref().len() as u64);
++}
++
+ #[derive(Default)]
+diff --git a/src/ids/identity_manager.rs b/src/ids/identity_manager.rs
+index 56c840e..0093615 100644
+--- a/src/ids/identity_manager.rs
++++ b/src/ids/identity_manager.rs
+@@ -913,3 +913,7 @@ impl IdentityResource {
+
+-    pub async fn send_message(&self, topic: &'static str, ids_message: IDSSendMessage, mut message_targets: Vec<DeliveryHandle>) -> Result<SendJob, PushError> {
++    pub async fn send_message(&self, topic: &'static str, ids_message: IDSSendMessage, message_targets: Vec<DeliveryHandle>) -> Result<SendJob, PushError> {
++        self.send_message_with_initial_timeout(topic, ids_message, message_targets, Duration::from_secs(15)).await
++    }
++
++    pub(crate) async fn send_message_with_initial_timeout(&self, topic: &'static str, ids_message: IDSSendMessage, mut message_targets: Vec<DeliveryHandle>, initial_timeout: Duration) -> Result<SendJob, PushError> {
+
+@@ -966,3 +970,3 @@ impl IdentityResource {
+                 },
+-                _time = tokio::time::sleep(Duration::from_millis(if received { 500 } else { 15000 })) => {
++                _time = tokio::time::sleep(if received { Duration::from_millis(500) } else { initial_timeout }) => {
+                     break;
+diff --git a/src/imessage/aps_client.rs b/src/imessage/aps_client.rs
+index 5d952aa..a34e7a5 100644
+--- a/src/imessage/aps_client.rs
++++ b/src/imessage/aps_client.rs
+@@ -313,2 +313,7 @@ impl IMClient {
+     pub async fn send(&self, message: &mut MessageInst) -> Result<SendJob, PushError> {
++        self.send_with_initial_timeout(message, Duration::from_secs(15)).await
++    }
++
++    /// Waits up to `initial_timeout` for the first send progress before aborting the IDS job.
++    pub async fn send_with_initial_timeout(&self, message: &mut MessageInst, initial_timeout: Duration) -> Result<SendJob, PushError> {
+         let handles = self.identity.get_handles().await;
+@@ -348,3 +353,3 @@ impl IMClient {
+             let ids_message = message.get_ids(&my_handles, &self.conn, false).await?;
+-            let sendjob = self.identity.send_message(topic, ids_message, targets).await;
++            let sendjob = self.identity.send_message_with_initial_timeout(topic, ids_message, targets, initial_timeout).await;
+
+@@ -358,3 +363,3 @@ impl IMClient {
+
+-        self.identity.send_message(topic, ids_message, message_targets).await
++        self.identity.send_message_with_initial_timeout(topic, ids_message, message_targets, initial_timeout).await
+     }
