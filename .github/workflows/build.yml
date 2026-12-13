@@ -27,6 +27,7 @@ jobs:
         run: |
           cargo test --locked
           cargo test --locked -p rustpush --lib packed_aps_round_trips_oldest_cached_key
+          cargo test --locked -p rustpush --lib empty_lookup_preserves_still_valid_cached_keys_and_backs_off
       - name: Build
         run: cargo build --release
       - name: Package release archive

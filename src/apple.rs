@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
@@ -41,6 +41,77 @@ const RENEWAL_STEP_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const PROACTIVE_RETRY_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 const URGENT_RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const RENEWAL_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const IDS_THROTTLE_COOLDOWN: Duration = Duration::from_secs(6 * 3600);
+
+/// Tracks whether Apple IDS `id-query` is currently returning zero keys for active iMessage
+/// senders. While active, passive `CheckTargets` queries are answered purely from local cache so
+/// we don't keep feeding Apple's lookup rate limiter or poison the phone's capability cache.
+#[derive(Default)]
+struct IdsThrottle {
+    until: Mutex<Option<Instant>>,
+}
+
+impl IdsThrottle {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn note_verification_failed(&self, sender: Option<&str>) {
+        self.note_verification_failed_at(Instant::now(), sender);
+    }
+
+    fn note_verification_failed_at(&self, now: Instant, sender: Option<&str>) {
+        let mut guard = self.until.lock().unwrap_or_else(|e| e.into_inner());
+        let already = guard.map_or(false, |u| now < u);
+        *guard = Some(now + IDS_THROTTLE_COOLDOWN);
+        if !already {
+            warn!(
+                "Apple IDS returned zero keys for active sender {:?}; pausing passive CheckTargets queries for {}h",
+                sender.unwrap_or(""),
+                IDS_THROTTLE_COOLDOWN.as_secs() / 3600
+            );
+        }
+    }
+
+    fn is_throttled(&self) -> bool {
+        self.is_throttled_at(Instant::now())
+    }
+
+    fn is_throttled_at(&self, now: Instant) -> bool {
+        let guard = self.until.lock().unwrap_or_else(|e| e.into_inner());
+        guard.map_or(false, |u| now < u)
+    }
+}
+
+/// False for short codes, NANP toll-free numbers, invalid NANP area codes, or malformed handles
+/// that can never be registered on iMessage (avoiding wasted IDS queries to Apple).
+fn is_queryable_imessage_target(target: &str) -> bool {
+    if let Some(email) = target.strip_prefix("mailto:") {
+        let mut parts = email.split('@');
+        let local = parts.next().unwrap_or("");
+        let domain = parts.next().unwrap_or("");
+        return !local.is_empty() && domain.contains('.') && parts.next().is_none();
+    }
+    let Some(num) = target.strip_prefix("tel:") else {
+        return false;
+    };
+    let Some(digits) = num.strip_prefix('+') else {
+        return false;
+    };
+    if digits.len() < 7 || digits.len() > 15 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if digits.len() == 11 && digits.starts_with('1') {
+        let npa = &digits[1..4];
+        if npa.starts_with('0') || npa.starts_with('1') {
+            return false;
+        }
+        if matches!(npa, "800" | "833" | "844" | "855" | "866" | "877" | "888") {
+            return false;
+        }
+    }
+    true
+}
 
 static KEYSTORE_INIT: Once = Once::new();
 
@@ -1078,11 +1149,14 @@ async fn bridge_session(
     let handles = im_client.identity.get_handles().await;
     info!("Apple bridge active; handles: {:?}", handles);
 
+    let ids_throttle = Arc::new(IdsThrottle::new());
+
     // Task 1: Apple -> Push clients
     let rx_client = Arc::clone(&im_client);
     let rx_hub = Arc::clone(hub);
     let rx_preferred = cfg.preferred_handle.clone();
     let rx_media = Arc::clone(&hub.media);
+    let rx_throttle = Arc::clone(&ids_throttle);
     let recv_task = tokio::spawn(async move {
         loop {
             let aps_msg = match aps_rx.recv().await {
@@ -1105,6 +1179,10 @@ async fn bridge_session(
                     continue;
                 }
             };
+
+            if inst.verification_failed {
+                rx_throttle.note_verification_failed(inst.sender.as_deref());
+            }
 
             let ts_ms = if inst.sent_timestamp > 0 {
                 inst.sent_timestamp
@@ -1565,10 +1643,12 @@ async fn bridge_session(
                         let hub = Arc::clone(hub);
                         let preferred = preferred_handle.clone();
                         let client_id = msg.client_id;
+                        let ids_throttle = Arc::clone(&ids_throttle);
 
                         tokio::spawn(async move {
                             let reply = check_imessage_targets(
                                 &im_client,
+                                &ids_throttle,
                                 preferred.as_deref(),
                                 req_id,
                                 targets,
@@ -1831,11 +1911,18 @@ async fn finish_phone_renewal(
 
 async fn check_imessage_targets(
     im_client: &IMClient,
+    ids_throttle: &IdsThrottle,
     preferred_handle: Option<&str>,
     req_id: String,
     raw_targets: Vec<String>,
 ) -> AppBody {
-    let normalized: Vec<String> = raw_targets.iter().map(|t| normalize_target(t)).collect();
+    let mut normalized: Vec<String> = Vec::with_capacity(raw_targets.len());
+    for raw in &raw_targets {
+        let t = normalize_target(raw);
+        if !t.is_empty() && !normalized.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+            normalized.push(t);
+        }
+    }
     if normalized.is_empty() {
         return AppBody::TargetStatus {
             req_id,
@@ -1843,6 +1930,24 @@ async fn check_imessage_targets(
             unregistered: Vec::new(),
         };
     }
+
+    let mut queryable = Vec::new();
+    let mut unregistered = Vec::new();
+    for t in &normalized {
+        if is_queryable_imessage_target(t) {
+            queryable.push(t.clone());
+        } else {
+            unregistered.push(t.clone());
+        }
+    }
+    if queryable.is_empty() {
+        return AppBody::TargetStatus {
+            req_id,
+            registered: Vec::new(),
+            unregistered,
+        };
+    }
+
     let handles = im_client.identity.get_handles().await;
     let Some(me) = pick_sender_handle(&handles, preferred_handle) else {
         return AppBody::TargetStatus {
@@ -1851,11 +1956,43 @@ async fn check_imessage_targets(
             unregistered: Vec::new(),
         };
     };
-    match registered_targets(im_client, &normalized, &me).await {
+
+    let (mut registered, cached_empty, missing) = im_client
+        .identity
+        .cached_target_status(&queryable, "com.apple.madrid", &me)
+        .await;
+
+    // While Apple is throttling id-query, answer strictly from cache without poisoning the phone
+    // with false negatives.
+    if ids_throttle.is_throttled() {
+        return AppBody::TargetStatus {
+            req_id,
+            registered,
+            unregistered,
+        };
+    }
+
+    unregistered.extend(cached_empty);
+
+    // For a multi-recipient group, once any member is known non-iMessage, the group cannot route
+    // over iMessage; skip querying the remaining uncached members.
+    if missing.is_empty() || (normalized.len() > 1 && !unregistered.is_empty()) {
+        return AppBody::TargetStatus {
+            req_id,
+            registered,
+            unregistered,
+        };
+    }
+
+    // Passive reachability check: use validate_targets (no x-required-for-message header),
+    // matching OpenBubbles and real Apple devices.
+    match im_client
+        .identity
+        .validate_targets(&missing, "com.apple.madrid", &me)
+        .await
+    {
         Ok(valid) => {
-            let mut registered = Vec::new();
-            let mut unregistered = Vec::new();
-            for t in normalized {
+            for t in missing {
                 if valid.iter().any(|v| v.eq_ignore_ascii_case(&t)) {
                     registered.push(t);
                 } else {
@@ -1872,8 +2009,8 @@ async fn check_imessage_targets(
             warn!("check_imessage_targets failed: {}", e);
             AppBody::TargetStatus {
                 req_id,
-                registered: Vec::new(),
-                unregistered: Vec::new(),
+                registered,
+                unregistered,
             }
         }
     }
@@ -1926,6 +2063,11 @@ async fn outgoing_conversation(
     }
 
     if check_registered {
+        for target in &targets {
+            if !is_queryable_imessage_target(target) {
+                bail!("target '{}' is not registered on iMessage", target);
+            }
+        }
         match registered_targets(im_client, &targets, &me).await {
             Ok(valid) => {
                 for target in &targets {
@@ -2586,5 +2728,32 @@ mod tests {
         early.changed().await.unwrap();
         assert!(early.borrow().provider_connected);
         let _ = late.borrow_and_update();
+    }
+
+    #[test]
+    fn queryable_target_filters_toll_free_short_codes_and_invalid_nanp() {
+        assert!(is_queryable_imessage_target("tel:+16025551234"));
+        assert!(is_queryable_imessage_target("tel:+447911123456"));
+        assert!(is_queryable_imessage_target("mailto:alice@icloud.com"));
+
+        assert!(!is_queryable_imessage_target("tel:+18005551234"));
+        assert!(!is_queryable_imessage_target("tel:+18334966381"));
+        assert!(!is_queryable_imessage_target("tel:+18449514714"));
+        assert!(!is_queryable_imessage_target("tel:+18885551234"));
+        assert!(!is_queryable_imessage_target("tel:+10123456789"));
+        assert!(!is_queryable_imessage_target("tel:+11602555123"));
+        assert!(!is_queryable_imessage_target("tel:+22000"));
+        assert!(!is_queryable_imessage_target("mailto:notanemail"));
+        assert!(!is_queryable_imessage_target(""));
+    }
+
+    #[test]
+    fn ids_throttle_pauses_and_expires() {
+        let t = IdsThrottle::new();
+        let start = Instant::now();
+        assert!(!t.is_throttled_at(start));
+        t.note_verification_failed_at(start, Some("tel:+16025551234"));
+        assert!(t.is_throttled_at(start + Duration::from_secs(60)));
+        assert!(!t.is_throttled_at(start + IDS_THROTTLE_COOLDOWN + Duration::from_secs(1)));
     }
 }

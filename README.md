@@ -66,8 +66,11 @@ sudo cp target/release/imsg-server /usr/local/bin/
 ```
 
 rustpush is a git submodule; this repository does not include its code. `scripts/setup.sh` applies
-`patches/rustpush-runtime-fairplay.patch`, which makes rustpush load its FairPlay certificates at
-runtime instead of compiling them in, so builds (including the published release) contain no keys.
+`patches/rustpush-*.patch` (loading FairPlay certificates at runtime, fixing packed APS key-table
+encoding and attachment retry timeouts, and minimizing Apple IDS `id-query` lookups by preserving
+still-valid cached keys on empty responses and backing off negative lookups). Passive target checks
+use `validate_targets` without `x-required-for-message`, skip non-queryable numbers and known-mixed
+groups, and pause automatically if Apple returns zero keys for an active incoming sender.
 
 ## Set up
 

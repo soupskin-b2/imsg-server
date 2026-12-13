@@ -1,0 +1,295 @@
+diff --git a/src/ids/identity_manager.rs b/src/ids/identity_manager.rs
+index 0093615..7e3aa77 100644
+--- a/src/ids/identity_manager.rs
++++ b/src/ids/identity_manager.rs
+@@ -21,7 +21,7 @@ use crate::{APSConnectionResource, APSMessage, IDSUser, MessageInst, OSConfig, P
+ 
+ use super::{user::{IDSDeliveryData, IDSNGMIdentity, IDSPublicIdentity, IDSService, IDSUserIdentity, IDSUserType, PrivateDeviceInfo, QueryOptions, ReportMessage}, CertifiedContext, IDSRecvMessage};
+ 
+-const EMPTY_REFRESH: Duration = Duration::from_secs(3600); // one hour
++const EMPTY_REFRESH: Duration = Duration::from_secs(6 * 3600); // six hours
+ 
+  // one minute. Used to prevent during message replay mass spamming IDS with queries for a given key.
+ const REFRESH_MIN: Duration = Duration::from_secs(60);
+@@ -38,14 +38,16 @@ pub enum MessageTarget {
+ #[derive(Serialize, Deserialize, Debug)]
+ struct CachedKeys {
+     keys: IDSLookupUser,
+-    at_ms: u64
++    at_ms: u64,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    empty_retry_after_ms: Option<u64>,
+ }
+ 
+ impl CachedKeys {
+     fn get_stale_time(&self) -> Duration {
+         SystemTime::now()
+             .duration_since(UNIX_EPOCH + Duration::from_millis(self.at_ms))
+-            .expect("Time went backwards")
++            .unwrap_or(Duration::ZERO)
+     }
+ 
+     fn is_valid(&self) -> bool {
+@@ -60,11 +62,18 @@ impl CachedKeys {
+     // should be refreshed
+     fn is_dirty(&self, refresh: bool) -> bool {
+         let stale_time = self.get_stale_time();
++        if self.keys.identities.is_empty() {
++            // Never hammer IDS every REFRESH_MIN on a handle that already returned zero keys.
++            return stale_time >= EMPTY_REFRESH;
++        }
+         if refresh {
+             return stale_time >= REFRESH_MIN;
+         }
+-        if self.keys.identities.is_empty() {
+-            return stale_time >= EMPTY_REFRESH;
++        if let Some(retry_after) = self.empty_retry_after_ms {
++            let now_ms = duration_since_epoch().as_millis() as u64;
++            if now_ms < retry_after && self.is_valid() {
++                return false;
++            }
+         }
+         self.keys.identities.iter().any(|key| stale_time.as_secs() >= key.session_token_refresh_seconds)
+     }
+@@ -330,14 +339,55 @@ impl KeyCache {
+         return !cached.is_dirty(refresh);
+     }
+ 
++    pub fn does_not_need_refresh_valid_only(&self, service: &str, handle: &str, keys_for: &str) -> bool {
++        let Some(handle_cache) = self.cache.get(service).and_then(|a| a.get(handle)) else {
++            return false
++        };
++        let Some(cached) = handle_cache.keys.get(keys_for) else {
++            return false
++        };
++        cached.is_valid()
++    }
++
++    pub fn cached_target_status(&self, service: &str, handle: &str, targets: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
++        let mut valid = Vec::new();
++        let mut cached_empty = Vec::new();
++        let mut missing = Vec::new();
++        let handle_cache = self.cache.get(service).and_then(|a| a.get(handle));
++        for target in targets {
++            match handle_cache.and_then(|hc| hc.keys.get(target)) {
++                Some(cached) if cached.is_valid() => {
++                    if cached.keys.identities.is_empty() {
++                        cached_empty.push(target.clone());
++                    } else {
++                        valid.push(target.clone());
++                    }
++                }
++                _ => missing.push(target.clone()),
++            }
++        }
++        (valid, cached_empty, missing)
++    }
++
+     pub fn put_keys(&mut self, service: &str, handle: &str, keys_for: &str, keys: IDSLookupUser) {
+         let Some(handle_cache) = self.cache.get_mut(service).and_then(|a| a.get_mut(handle)) else {
+             panic!("No handle cache for service {service} handle {handle}!");
+         };
+-        let ms_now = duration_since_epoch().as_millis();
++        let ms_now = duration_since_epoch().as_millis() as u64;
++        if keys.identities.is_empty() {
++            if let Some(existing) = handle_cache.keys.get_mut(keys_for) {
++                if !existing.keys.identities.is_empty() && existing.is_valid() {
++                    warn!("Preserving still-valid cached IDS keys for {} after empty lookup response", keys_for);
++                    existing.empty_retry_after_ms = Some(ms_now + EMPTY_REFRESH.as_millis() as u64);
++                    self.save();
++                    return;
++                }
++            }
++        }
+         handle_cache.keys.insert(keys_for.to_string(), CachedKeys {
+             keys,
+-            at_ms: ms_now as u64
++            at_ms: ms_now,
++            empty_retry_after_ms: None,
+         });
+         self.save();
+     }
+@@ -671,7 +721,7 @@ impl IdentityResource {
+             .ok_or(PushError::KeyNotFound(handle.to_string()))?.clone())
+     }
+ 
+-    async fn cache_keys_once(&self, topic: &'static str, participants: &[String], handle: &str, refresh: bool, meta: &QueryOptions) -> Result<(), PushError> {
++    async fn cache_keys_once(&self, topic: &'static str, participants: &[String], handle: &str, refresh: bool, valid_only: bool, meta: &QueryOptions) -> Result<(), PushError> {
+         // only one IDS query can happen at the a time. period.
+        let id_lock = self.query_lock.lock().await;
+ 
+@@ -679,8 +729,13 @@ impl IdentityResource {
+        // find participants whose keys need to be fetched
+        debug!("Getting keys for {:?}", participants);
+        let key_cache = self.cache.lock().await;
+-       let fetch: Vec<String> = participants.iter().filter(|p| !key_cache.does_not_need_refresh(&topic, handle, *p, refresh))
+-           .map(|p| p.to_string()).collect();
++       let fetch: Vec<String> = participants.iter().filter(|p| {
++           if valid_only {
++               !key_cache.does_not_need_refresh_valid_only(&topic, handle, *p)
++           } else {
++               !key_cache.does_not_need_refresh(&topic, handle, *p, refresh)
++           }
++       }).map(|p| p.to_string()).collect();
+        if fetch.len() == 0 {
+            return Ok(())
+        }
+@@ -824,13 +879,32 @@ impl IdentityResource {
+     }
+ 
+     pub async fn cache_keys(&self, topic: &'static str, participants: &[String], handle: &str, refresh: bool, meta: &QueryOptions) -> Result<(), PushError> {
+-        (|| async { self.cache_keys_once(topic, participants, handle, refresh, meta).await })
++        (|| async { self.cache_keys_once(topic, participants, handle, refresh, false, meta).await })
++            .retry(&ConstantBuilder::default().with_delay(Duration::ZERO).with_max_times(1))
++            .when(|e| !matches!(e, PushError::DoNotRetry(_))).await
++            .map_err(|e| PushError::DoNotRetry(Box::new(e)))
++    }
++
++    async fn cache_keys_if_invalid(&self, topic: &'static str, participants: &[String], handle: &str, meta: &QueryOptions) -> Result<(), PushError> {
++        (|| async { self.cache_keys_once(topic, participants, handle, false, true, meta).await })
+             .retry(&ConstantBuilder::default().with_delay(Duration::ZERO).with_max_times(1))
+             .when(|e| !matches!(e, PushError::DoNotRetry(_))).await
+             .map_err(|e| PushError::DoNotRetry(Box::new(e)))
+     }
+ 
+     pub async fn get_key_for_sender_once(&self, topic: &'static str, handle: &str, sender: &str, encryption: &str, sender_token: &[u8], is_retry: bool) -> Result<IDSDeliveryData, PushError> {
++        if !is_retry {
++            let cache = self.cache.lock().await;
++            let keys = cache.get_keys(&topic, handle, sender);
++            if let Some(my_key) = keys.iter().find(|key| key.push_token == sender_token) {
++                let pair_ec_ok = encryption != "pair-ec"
++                    || (my_key.get_device_key().is_some()
++                        && my_key.client_data.public_message_ngm_device_prekey_data_key.is_some());
++                if pair_ec_ok {
++                    return Ok((*my_key).clone());
++                }
++            }
++        }
+         self.cache_keys(topic, &[sender.to_string()], handle, is_retry, &QueryOptions { required_for_message: false, result_expected: true }).await?;
+ 
+         let cache = self.cache.lock().await;
+@@ -864,11 +938,16 @@ impl IdentityResource {
+     }
+ 
+     pub async fn validate_targets(&self, targets: &[String], topic: &'static str, handle: &str) -> Result<Vec<String>, PushError> {
+-        self.cache_keys(topic, targets, handle, false, &QueryOptions::default()).await?;
++        self.cache_keys_if_invalid(topic, targets, handle, &QueryOptions::default()).await?;
+         let key_cache = self.cache.lock().await;
+         Ok(targets.iter().filter(|target| !key_cache.get_keys(&topic, handle, *target).is_empty()).map(|i| i.clone()).collect())
+     }
+ 
++    pub async fn cached_target_status(&self, targets: &[String], topic: &'static str, handle: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
++        let key_cache = self.cache.lock().await;
++        key_cache.cached_target_status(topic, handle, targets)
++    }
++
+     pub async fn refresh_handles(&self, topic: &'static str, handle: &str, handles: &[DeliveryHandle]) -> Result<Vec<DeliveryHandle>, PushError> {
+         if handles.is_empty() {
+             return Ok(vec![])
+@@ -1223,3 +1302,106 @@ impl InnerSendJob {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod respectful_ids_tests {
++    use super::*;
++    use crate::ids::user::{IDSUserIdentity, ParsedClientData};
++
++    fn sample_delivery(refresh_s: u64, expires_s: u64) -> IDSDeliveryData {
++        use openssl::ec::{EcGroup, EcKey};
++        use openssl::nid::Nid;
++        use openssl::rsa::Rsa;
++        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
++        let ec_priv = EcKey::generate(&group).unwrap();
++        let ec_pub = EcKey::from_public_key(&group, ec_priv.public_key()).unwrap();
++        let rsa_priv = Rsa::generate(1024).unwrap();
++        let rsa_pub = Rsa::public_key_from_der(&rsa_priv.public_key_to_der().unwrap()).unwrap();
++        IDSDeliveryData {
++            client_data: ParsedClientData {
++                public_message_identity_key: IDSPublicIdentity {
++                    signing_key: ec_pub,
++                    encryption_key: rsa_pub,
++                },
++                public_message_ngm_device_prekey_data_key: None,
++                ngm_public_identity: None,
++                supports_certified_delivery_v1: true,
++            },
++            push_token: vec![1, 2, 3, 4],
++            session_token: vec![5, 6, 7, 8],
++            session_token_expires_seconds: expires_s,
++            session_token_refresh_seconds: refresh_s,
++            kt_loggable_data: None,
++        }
++    }
++
++    fn test_cache(path: PathBuf) -> KeyCache {
++        let mut madrid = HashMap::new();
++        madrid.insert("tel:+15550001111".to_string(), CachedHandle::default());
++        let mut cache = HashMap::new();
++        cache.insert("com.apple.madrid".to_string(), madrid);
++        KeyCache {
++            cache,
++            message_counter: HashMap::new(),
++            cache_location: path,
++        }
++    }
++
++    #[test]
++    fn empty_lookup_preserves_still_valid_cached_keys_and_backs_off() {
++        let path = std::env::temp_dir().join(format!("rustpush_keycache_{}.plist", Uuid::new_v4()));
++        let mut kc = test_cache(path.clone());
++        let now_ms = duration_since_epoch().as_millis() as u64;
++        // Cached 10 hours ago: past 8h refresh, still well within 7d expiry.
++        let ten_hours_ago = now_ms - 10 * 3600 * 1000;
++        kc.cache.get_mut("com.apple.madrid").unwrap()
++            .get_mut("tel:+15550001111").unwrap()
++            .keys.insert("tel:+15552223333".to_string(), CachedKeys {
++                keys: IDSLookupUser {
++                    identities: vec![sample_delivery(28800, 604800)],
++                    sender_correlation_identifier: None,
++                },
++                at_ms: ten_hours_ago,
++                empty_retry_after_ms: None,
++            });
++
++        assert!(kc.does_not_need_refresh_valid_only("com.apple.madrid", "tel:+15550001111", "tel:+15552223333"));
++        assert!(!kc.does_not_need_refresh("com.apple.madrid", "tel:+15550001111", "tel:+15552223333", false));
++
++        // Throttled empty response must NOT wipe still-valid keys, and must suppress immediate retries.
++        kc.put_keys("com.apple.madrid", "tel:+15550001111", "tel:+15552223333", IDSLookupUser {
++            identities: vec![],
++            sender_correlation_identifier: None,
++        });
++        assert_eq!(kc.get_keys("com.apple.madrid", "tel:+15550001111", "tel:+15552223333").len(), 1);
++        assert!(kc.does_not_need_refresh("com.apple.madrid", "tel:+15550001111", "tel:+15552223333", false));
++
++        // Once expired (>7d), an empty response replaces the expired keys.
++        let eight_days_ago = now_ms - 8 * 86400 * 1000;
++        kc.cache.get_mut("com.apple.madrid").unwrap()
++            .get_mut("tel:+15550001111").unwrap()
++            .keys.get_mut("tel:+15552223333").unwrap().at_ms = eight_days_ago;
++        kc.put_keys("com.apple.madrid", "tel:+15550001111", "tel:+15552223333", IDSLookupUser {
++            identities: vec![],
++            sender_correlation_identifier: None,
++        });
++        assert!(kc.get_keys("com.apple.madrid", "tel:+15550001111", "tel:+15552223333").is_empty());
++
++        // Even with refresh=true, an empty entry must respect EMPTY_REFRESH, not REFRESH_MIN (60s).
++        let two_mins_ago = now_ms - 120 * 1000;
++        kc.cache.get_mut("com.apple.madrid").unwrap()
++            .get_mut("tel:+15550001111").unwrap()
++            .keys.get_mut("tel:+15552223333").unwrap().at_ms = two_mins_ago;
++        assert!(kc.does_not_need_refresh("com.apple.madrid", "tel:+15550001111", "tel:+15552223333", true));
++
++        let (valid, empty, missing) = kc.cached_target_status(
++            "com.apple.madrid",
++            "tel:+15550001111",
++            &["tel:+15552223333".to_string(), "tel:+15554445555".to_string()],
++        );
++        assert!(valid.is_empty());
++        assert_eq!(empty, vec!["tel:+15552223333".to_string()]);
++        assert_eq!(missing, vec!["tel:+15554445555".to_string()]);
++        let _ = fs::remove_file(path);
++    }
++}
