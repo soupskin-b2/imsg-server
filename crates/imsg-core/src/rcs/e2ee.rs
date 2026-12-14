@@ -11,7 +11,7 @@
 //! - Local `e2ee_state.json` persistence in `rcs_dir` (mode `0600`) for Signal identity keys,
 //!   prekeys imported from `bugle_db`, and per-device Double Ratchet sessions.
 
-use crate::config::restrict_permissions;
+use crate::sink::restrict_permissions;
 use crate::rcs::wire::{
     PeerPreKeyBundle, ProtoReader, ProtoWriter, TachygramContent, TachygramHeader,
     TachygramMessage, WireVal,

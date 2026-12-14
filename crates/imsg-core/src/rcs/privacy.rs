@@ -186,7 +186,7 @@ pub fn strip_png_metadata(data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Redacts an E.164 phone number for log lines (keeps only last 4 digits, e.g. `***0316`).
+/// Redacts an E.164 phone number for log lines (keeps only last 4 digits, e.g. `***0199`).
 pub fn redact_phone(phone: &str) -> String {
     let trimmed = phone.trim();
     if trimmed.len() <= 4 {

@@ -55,19 +55,43 @@ tar -xzf imsg-server-linux-x86_64.tar.gz
 sudo install -m 755 imsg-server /usr/local/bin/imsg-server
 ```
 
+## Architecture: Reusable Core + Optional Bridge Server
+
+This repository is a 3-crate Cargo workspace so the bridge server is completely optional:
+
+| Crate | Purpose |
+| --- | --- |
+| `crates/imsg-core` | Reusable Apple iMessage + Google RCS (Tachygram) protocol engine, router, media store, and keepalive/power policy — no server socket or pairing code. Compiles for both Linux/Windows servers and ARMv7 Android. |
+| `crates/imsg-server` | Optional always-on bridge server binary: port 443 TLS push listener, multi-client `Hub`, built-in iPhone registration relay, pairing, and `/rcs-bootstrap/` APK distribution. |
+| `crates/imsg-android` | Thin JNI `cdylib` (`libimsg_core.so`) wrapping `imsg-core` directly inside `BMms` on the Sonim XP3800 (`armv7-linux-androideabi`, API 27). |
+
+In **Messages > Settings > Modern messaging**, iMessage and RCS each independently select **Off**, **Direct (on phone)**, or **Via bridge server**, so you can run all-direct, all-server, or hybrid (for example, iMessage via bridge server + RCS directly on the phone).
+
+### On-device keepalive & battery preservation (`imsg-core`)
+
+- **Apple APNs (`patches/rustpush-z-keepalive.patch`):** sends `SetState` (`0x14`) active/background hints and adaptively probes longer keepalive intervals (`300s -> 600s -> 900s -> 1200s -> 1500s`, up to 25 min) woken via Android `AlarmManager`.
+- **Google Tachyon RCS (`RcsPowerMode::PowerAware`):** Google's `ReceiveMessagesRequest` carries no keepalive negotiation field and sends ~10s server `Pong` frames. In Direct mode, `imsg-core` keeps `ReceiveMessages` open while the screen is on (and for 60s after sending) for instant delivery, then cleanly closes the stream when the screen turns off and uses `AlarmManager`-driven unary `PullMessages` wakeups (configurable 1–10 min, default 2 min) so the phone stays in deep sleep.
+
 ## Build
 
 ```sh
 git clone https://github.com/soupskin-b2/imsg-server
 cd imsg-server
 scripts/setup.sh            # fetches and patches rustpush
-cargo build --release       # needs Rust, protoc and a C toolchain
+cargo build --release       # builds imsg-core + imsg-server (needs Rust, protoc and a C toolchain)
 sudo cp target/release/imsg-server /usr/local/bin/
 ```
 
+To cross-compile the on-device Android JNI library (`libimsg_core.so`) for the Sonim XP3800 (ARMv7, API 27):
+
+```sh
+ANDROID_NDK_ROOT=/path/to/android-ndk bash scripts/build-android.sh \
+    ../wave_packages/mods/messages/build/native/arm/libimsg_core.so
+```
+
 rustpush is a git submodule; this repository does not include its code. `scripts/setup.sh` applies
-`patches/rustpush-runtime-fairplay.patch`, which makes rustpush load its FairPlay certificates at
-runtime instead of compiling them in, so builds (including the published release) contain no keys.
+`patches/rustpush-runtime-fairplay.patch` (runtime FairPlay cert loading, so builds contain no keys)
+and `patches/rustpush-z-keepalive.patch` (configurable APNs keepalive and `SetState` control).
 
 ## Set up
 
@@ -281,7 +305,11 @@ what is strictly necessary for message delivery:
 - **Zero telemetry or contact-book scraping:** no Clearcut analytics, Phenotype flags, SafeUrl
   link checks, spam reporting, or unsolicited bulk contact lookups are ever performed; only the
   recipient of an opened thread is checked on demand.
-- **Log redaction:** phone numbers are redacted to their last 4 digits (`***0316`) and tokens,
+- **Bootstrap SMS privacy filter (`TelephonyProvider`):** during the brief one-time RCS setup window,
+  Messages Improved filters `READ_SMS` queries from temporary Google packages so they can never read
+  existing user SMS or MMS history — only the new incoming verification SMS arriving inside the active
+  setup window.
+- **Log redaction:** phone numbers are redacted to their last 4 digits (`***0199`) and tokens,
   keys, and message contents are never logged.
 
 ## Files

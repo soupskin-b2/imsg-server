@@ -7,7 +7,7 @@
 //!
 //! State is persisted atomically to `<rcs_dir>/mls_state.json` (mode `0600`).
 
-use crate::config::restrict_permissions;
+use crate::sink::restrict_permissions;
 use crate::rcs::mls_kds::{
     build_tbs_participant_info_der, encode_create_certificate_req, CreateCertParams,
     GOOGLE_VENDOR_ID,

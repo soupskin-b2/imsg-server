@@ -7,9 +7,10 @@ use crate::body::{
     SETUP_READY, SETUP_WAITING_SMS, SETUP_WORKING,
 };
 use crate::media::{self, MediaStore};
-use crate::config::Config;
-use crate::push::{Hub, IncomingClientMsg};
-use crate::relay::{RelayHub, RelayStatus};
+use crate::sink::{
+    ApnsKeepAlivePolicy, AppleControlEvent, AppleCoreConfig, IncomingClientMsg, MessageSink,
+    RelayStatus, RelayStatusSource, WakeupDriver,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use keystore::init_keystore;
 use keystore::software::{SoftwareEncryptor, SoftwareKeystore};
@@ -20,11 +21,11 @@ use plist::Data;
 use rand::RngCore;
 use rustpush::{
     authenticate_phone, get_gateways_for_mccmnc, register, APSConnection, APSConnectionResource,
-    APSState, Attachment, AuthPhone, BalloonLayout, ConversationData, EditMessage, ExtensionApp,
-    IDSNGMIdentity, UnsendMessage,
-    IDSUser, IMClient, IndexedMessagePart, MMCSFile, Message, MessageInst, MessagePart,
-    MessageParts, MessageType, NormalMessage, OSConfig, PushError, Reaction, ReactMessage,
-    ReactMessageType, RelayConfig, ResourceFailure, ResourceState, MADRID_SERVICE,
+    APSKeepAliveConfig, APSState, Attachment, AuthPhone, BalloonLayout, ConversationData,
+    EditMessage, ExtensionApp, IDSNGMIdentity, IDSUser, IMClient, IndexedMessagePart, MMCSFile,
+    Message, MessageInst, MessagePart, MessageParts, MessageType, NormalMessage, OSConfig,
+    PushError, ReactMessage, ReactMessageType, Reaction, RelayConfig, ResourceFailure,
+    ResourceState, UnsendMessage, MADRID_SERVICE,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -157,14 +158,14 @@ impl AppleStatusTracker {
         }
     }
 
-    async fn save_and_broadcast(&self, hub: &Hub) {
+    async fn save_and_broadcast(&self, hub: &Arc<dyn MessageSink>) {
         self.save();
         if let Ok(encoded) = self.to_reg_info().encode() {
             hub.deliver_connected(encoded).await;
         }
     }
 
-    async fn send_to(&self, hub: &Hub, client_id: &str) {
+    async fn send_to(&self, hub: &Arc<dyn MessageSink>, client_id: &str) {
         deliver(hub, client_id, self.to_reg_info()).await;
     }
 }
@@ -315,7 +316,7 @@ fn init_software_keystore(apple_dir: &Path) -> Result<()> {
             .with_context(|| format!("failed to create {}", key_path.display()))?;
         f.write_all(&arr)?;
         f.sync_all()?;
-        crate::config::restrict_permissions(&key_path);
+        crate::sink::restrict_permissions(&key_path);
         arr
     };
 
@@ -342,9 +343,22 @@ async fn setup_push_connection(
     relay: &RelayConfig,
     identity: &IDSNGMIdentity,
     saved_push: Option<APSState>,
+    keepalive_policy: ApnsKeepAlivePolicy,
 ) -> Result<(APSConnection, Option<PushError>)> {
     let os_cfg: Arc<dyn OSConfig> = Arc::new(relay.clone());
-    let (conn, err) = APSConnectionResource::new(os_cfg, saved_push).await;
+    let ka_cfg = match keepalive_policy {
+        ApnsKeepAlivePolicy::ServerFixed { interval_secs } => APSKeepAliveConfig {
+            interval_secs,
+            state_interval: 0x7FFFFFFF,
+            external_driver: false,
+        },
+        ApnsKeepAlivePolicy::MobileAdaptive { initial_secs, .. } => APSKeepAliveConfig {
+            interval_secs: initial_secs as u64,
+            state_interval: initial_secs as i64,
+            external_driver: true,
+        },
+    };
+    let (conn, err) = APSConnectionResource::new_with_keepalive(os_cfg, saved_push, ka_cfg).await;
 
     let saved_identity = identity
         .save(IDENTITY_TAG)
@@ -493,19 +507,30 @@ pub fn pick_sender_handle(handles: &[String], preferred: Option<&str>) -> Option
     handles.first().cloned()
 }
 
-/// Runs the Apple side. With a saved registration it starts the bridge right away; otherwise it
-/// walks the first paired phone through phone-number registration, then starts the bridge.
+/// Runs the Apple side with server defaults (no external mobile wakeup control channel).
 pub async fn run_apple(
-    cfg: &Config,
-    hub: Arc<Hub>,
-    relay: Arc<RelayHub>,
+    cfg: &AppleCoreConfig,
+    hub: Arc<dyn MessageSink>,
+    relay: Arc<dyn RelayStatusSource>,
+    internal_relay: (String, String),
+    incoming_rx: mpsc::Receiver<IncomingClientMsg>,
+) -> Result<()> {
+    run_apple_with_control(cfg, hub, relay, internal_relay, incoming_rx, None).await
+}
+
+/// Runs the Apple side, optionally driven by external mobile keepalive / screen-state events.
+pub async fn run_apple_with_control(
+    cfg: &AppleCoreConfig,
+    hub: Arc<dyn MessageSink>,
+    relay: Arc<dyn RelayStatusSource>,
     internal_relay: (String, String),
     mut incoming_rx: mpsc::Receiver<IncomingClientMsg>,
+    ctrl_rx: Option<mpsc::Receiver<AppleControlEvent>>,
 ) -> Result<()> {
     init_software_keystore(&cfg.apple_dir)?;
     crate::fairplay::install(&crate::fairplay::dir(&cfg.apple_dir))?;
     if cfg.apple_dir.join("id.plist").exists() {
-        return run_bridge(cfg, hub, relay, internal_relay, incoming_rx).await;
+        return run_bridge(cfg, hub, relay, internal_relay, incoming_rx, ctrl_rx).await;
     }
     info!("not registered with Apple yet; waiting for a paired phone to register its number");
 
@@ -513,7 +538,7 @@ pub async fn run_apple(
     let mut connect_rx = hub.subscribe_connects();
     let mut status = AppleStatusTracker::new(
         &cfg.state_dir,
-        cfg.renewal.lead_days,
+        cfg.renewal_lead_days,
         &relay.status(),
     );
     status.state = REG_STATE_NEEDS_PHONE;
@@ -588,6 +613,7 @@ pub async fn run_apple(
                                     hub,
                                     relay,
                                     incoming_rx,
+                                    ctrl_rx,
                                     done.conn,
                                     done.relay,
                                     done.identity,
@@ -633,7 +659,7 @@ pub async fn run_apple(
     Ok(())
 }
 
-async fn deliver(hub: &Hub, client_id: &str, body: AppBody) {
+async fn deliver(hub: &Arc<dyn MessageSink>, client_id: &str, body: AppBody) {
     match body.encode() {
         Ok(encoded) => {
             if let Err(e) = hub.deliver(client_id, encoded).await {
@@ -644,7 +670,7 @@ async fn deliver(hub: &Hub, client_id: &str, body: AppBody) {
     }
 }
 
-async fn send_status(hub: &Hub, client_id: &str, state: u8, detail: &str) {
+async fn send_status(hub: &Arc<dyn MessageSink>, client_id: &str, state: u8, detail: &str) {
     let body = AppBody::SetupStatus {
         state,
         detail: detail.to_string(),
@@ -694,7 +720,7 @@ impl PhoneSetup {
     /// Activates with Apple if needed and returns (gateway, REG-REQ text) for the phone to send.
     async fn start(
         &mut self,
-        cfg: &Config,
+        cfg: &AppleCoreConfig,
         internal_relay: &(String, String),
         mccmnc: &str,
     ) -> Result<(String, String)> {
@@ -711,7 +737,7 @@ impl PhoneSetup {
     }
 
     /// Registers the number from Apple's REG-RESP and saves the credentials.
-    async fn finish(&mut self, cfg: &Config, reg_resp: &str) -> Result<Registered> {
+    async fn finish(&mut self, cfg: &AppleCoreConfig, reg_resp: &str) -> Result<Registered> {
         let parsed = parse_reg_resp(reg_resp)?;
         if let (Some(want), Some(got)) = (&self.req_id, &parsed.req_id) {
             if want != got {
@@ -791,7 +817,7 @@ async fn register_users(
 }
 
 /// Connects to Apple push, activating a new device through the built-in relay if there is none saved.
-async fn activate(cfg: &Config, internal_relay: &(String, String)) -> Result<Activated> {
+async fn activate(cfg: &AppleCoreConfig, internal_relay: &(String, String)) -> Result<Activated> {
     let hw_path = cfg.apple_dir.join("hw_info.plist");
     let (relay, identity, saved_push) = if hw_path.exists() {
         let mut hw: SavedHardwareState = plist::from_file(&hw_path)
@@ -839,7 +865,14 @@ async fn activate(cfg: &Config, internal_relay: &(String, String)) -> Result<Act
             IDSNGMIdentity::new().map_err(|e| anyhow!("failed to create IDSNGMIdentity: {}", e))?;
         (relay, identity, None)
     };
-    let (conn, err) = setup_push_connection(&cfg.apple_dir, &relay, &identity, saved_push).await?;
+    let (conn, err) = setup_push_connection(
+        &cfg.apple_dir,
+        &relay,
+        &identity,
+        saved_push,
+        cfg.apns_keepalive,
+    )
+    .await?;
     if let Some(err) = err {
         bail!("Apple push activation failed: {}", err);
     }
@@ -851,30 +884,50 @@ async fn activate(cfg: &Config, internal_relay: &(String, String)) -> Result<Act
 }
 
 async fn run_bridge(
-    cfg: &Config,
-    hub: Arc<Hub>,
-    relay: Arc<RelayHub>,
+    cfg: &AppleCoreConfig,
+    hub: Arc<dyn MessageSink>,
+    relay: Arc<dyn RelayStatusSource>,
     internal_relay: (String, String),
     incoming_rx: mpsc::Receiver<IncomingClientMsg>,
+    ctrl_rx: Option<mpsc::Receiver<AppleControlEvent>>,
 ) -> Result<()> {
     let hw_path = cfg.apple_dir.join("hw_info.plist");
     let id_path = cfg.apple_dir.join("id.plist");
     let mut hw: SavedHardwareState = plist::from_file(&hw_path)
         .with_context(|| format!("failed to load {}", hw_path.display()))?;
-    // Always point the loaded RelayConfig at the built-in loopback bridge (migrates existing installs).
-    apply_builtin_relay(&mut hw.relay, &internal_relay);
+    // Always point the loaded RelayConfig at the configured relay (migrates existing installs).
+    if !internal_relay.0.is_empty() {
+        apply_builtin_relay(&mut hw.relay, &internal_relay);
+    }
     let users: Vec<IDSUser> = plist::from_file(&id_path)
         .with_context(|| format!("failed to load {}", id_path.display()))?;
     let identity = IDSNGMIdentity::restore(hw.identity.as_ref(), IDENTITY_TAG)
         .map_err(|e| anyhow!("failed to restore IDSNGMIdentity: {}", e))?;
 
     info!("restoring Apple APS connection...");
-    let (conn, push_err) =
-        setup_push_connection(&cfg.apple_dir, &hw.relay, &identity, Some(hw.push)).await?;
+    let (conn, push_err) = setup_push_connection(
+        &cfg.apple_dir,
+        &hw.relay,
+        &identity,
+        Some(hw.push),
+        cfg.apns_keepalive,
+    )
+    .await?;
     if let Some(err) = push_err {
         warn!("APS restore returned error: {}", err);
     }
-    bridge_loop(cfg, hub, relay, incoming_rx, conn, hw.relay, identity, users).await
+    bridge_loop(
+        cfg,
+        hub,
+        relay,
+        incoming_rx,
+        ctrl_rx,
+        conn,
+        hw.relay,
+        identity,
+        users,
+    )
+    .await
 }
 
 enum RenewalPhase {
@@ -965,28 +1018,107 @@ enum SessionOutcome {
     RestartWithUsers(Vec<IDSUser>),
 }
 
+/// Mobile battery-saving adaptive APNs keepalive controller (models iOS `apsd` / `PCConnectionManager`).
+/// Probes upward through `[300, 600, 900, 1200, 1500]` seconds on consecutive successful Pongs,
+/// negotiates the chosen interval with Apple via `SetState` (0x14), halves on timeout, and lets
+/// Android's `AlarmManager` (`WakeupDriver`) wake the CPU only when a ping is due.
+fn spawn_mobile_apns_keepalive(
+    conn: APSConnection,
+    wakeup: Arc<dyn WakeupDriver>,
+    initial_secs: u32,
+    max_secs: u32,
+    mut ctrl_rx: mpsc::Receiver<AppleControlEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        const STEPS: &[u32] = &[300, 600, 900, 1200, 1500];
+        let mut cur_secs = initial_secs.max(120).min(max_secs.max(300));
+        let mut consecutive_ok: u32 = 0;
+        let mut screen_active = true;
+
+        let _ = conn.set_power_state(screen_active, cur_secs).await;
+        wakeup.schedule_wakeup("apns", (cur_secs as u64) * 1000);
+        info!("[apns-ka] mobile adaptive keepalive started at {}s (max {}s)", cur_secs, max_secs);
+
+        while let Some(ev) = ctrl_rx.recv().await {
+            match ev {
+                AppleControlEvent::ScreenInteractive(active) => {
+                    if screen_active != active {
+                        screen_active = active;
+                        if let Err(e) = conn.set_power_state(screen_active, cur_secs).await {
+                            debug!("[apns-ka] SetState(active={}) failed: {}", active, e);
+                        }
+                    }
+                }
+                AppleControlEvent::KeepAliveTick => {
+                    wakeup.acquire_wakelock("apns", 20_000);
+                    match conn.ping_now().await {
+                        Ok(()) => {
+                            consecutive_ok += 1;
+                            if consecutive_ok >= 2 && cur_secs < max_secs {
+                                let next = STEPS
+                                    .iter()
+                                    .copied()
+                                    .find(|&s| s > cur_secs)
+                                    .unwrap_or(max_secs)
+                                    .min(max_secs);
+                                if next > cur_secs {
+                                    cur_secs = next;
+                                    consecutive_ok = 0;
+                                    info!("[apns-ka] negotiated longer keepalive: {}s", cur_secs);
+                                    let _ = conn.set_power_state(screen_active, cur_secs).await;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            consecutive_ok = 0;
+                            let prev = cur_secs;
+                            cur_secs = (cur_secs / 2).max(180);
+                            warn!(
+                                "[apns-ka] ping failed ({}); backing off keepalive {}s -> {}s",
+                                e, prev, cur_secs
+                            );
+                            let _ = conn.set_power_state(screen_active, cur_secs).await;
+                        }
+                    }
+                    wakeup.schedule_wakeup("apns", (cur_secs as u64) * 1000);
+                    wakeup.release_wakelock("apns");
+                }
+            }
+        }
+        wakeup.cancel_wakeup("apns");
+    })
+}
+
 /// Runs `IMClient` sessions in a loop; after a successful phone-number renewal/re-auth, rebuilds
 /// `IMClient` cleanly on the live `APSConnection` with the fresh `IDSUser` credentials.
+#[allow(clippy::too_many_arguments)]
 async fn bridge_loop(
-    cfg: &Config,
-    hub: Arc<Hub>,
-    relay: Arc<RelayHub>,
+    cfg: &AppleCoreConfig,
+    hub: Arc<dyn MessageSink>,
+    relay: Arc<dyn RelayStatusSource>,
     mut incoming_rx: mpsc::Receiver<IncomingClientMsg>,
+    ctrl_rx: Option<mpsc::Receiver<AppleControlEvent>>,
     conn: APSConnection,
     relay_cfg: RelayConfig,
     identity: IDSNGMIdentity,
     mut users: Vec<IDSUser>,
 ) -> Result<()> {
-    // Subscribe before the first snapshot and keep these for every session. A watch receiver
-    // treats the value current when it subscribes as seen, and a broadcast receiver only gets
-    // what is sent after it subscribes: subscribed after `IMClient::new` (as before), a relay
-    // provider connecting meanwhile, typically right after a restart, never reached REG_INFO
-    // (the phone said "Relay offline" until the provider reconnected), and a phone connecting
-    // meanwhile got no REG_INFO (Messages 1.7.3+ no longer asks for it).
+    let _ka_guard = match (cfg.apns_keepalive, ctrl_rx) {
+        (ApnsKeepAlivePolicy::MobileAdaptive { initial_secs, max_secs }, Some(rx)) => {
+            Some(spawn_mobile_apns_keepalive(
+                conn.clone(),
+                Arc::clone(&cfg.wakeup),
+                initial_secs,
+                max_secs,
+                rx,
+            ))
+        }
+        _ => None,
+    };
     let mut relay_status_rx = relay.subscribe_status();
     let mut connect_rx = hub.subscribe_connects();
     let initial_relay = relay_status_rx.borrow_and_update().clone();
-    let mut status = AppleStatusTracker::new(&cfg.state_dir, cfg.renewal.lead_days, &initial_relay);
+    let mut status = AppleStatusTracker::new(&cfg.state_dir, cfg.renewal_lead_days, &initial_relay);
     status.state = REG_STATE_OK;
     status.detail.clear();
     status.last_success_ms = Some(now_epoch_ms());
@@ -995,7 +1127,7 @@ async fn bridge_loop(
         let days_left = exp_ms.saturating_sub(now_epoch_ms()) / MS_PER_DAY;
         info!(
             "Apple phone auth certificate expires in ~{} days (proactive renewal lead={} days)",
-            days_left, cfg.renewal.lead_days
+            days_left, cfg.renewal_lead_days
         );
     }
     if let Some(rereg_ms) = status.next_rereg_at_ms {
@@ -1003,7 +1135,7 @@ async fn bridge_loop(
         info!("next IDS re-registration (through the relay) in ~{} hours", hours_left);
     }
     status.save_and_broadcast(&hub).await;
-    hub.media.set_aps(conn.clone());
+    hub.media().set_aps(conn.clone());
 
     loop {
         let outcome = bridge_session(
@@ -1039,8 +1171,8 @@ async fn bridge_loop(
 
 #[allow(clippy::too_many_arguments)]
 async fn bridge_session(
-    cfg: &Config,
-    hub: &Arc<Hub>,
+    cfg: &AppleCoreConfig,
+    hub: &Arc<dyn MessageSink>,
     incoming_rx: &mut mpsc::Receiver<IncomingClientMsg>,
     conn: &APSConnection,
     relay_cfg: &RelayConfig,
@@ -1082,7 +1214,7 @@ async fn bridge_session(
     let rx_client = Arc::clone(&im_client);
     let rx_hub = Arc::clone(hub);
     let rx_preferred = cfg.preferred_handle.clone();
-    let rx_media = Arc::clone(&hub.media);
+    let rx_media = Arc::clone(hub.media());
     let recv_task = tokio::spawn(async move {
         loop {
             let aps_msg = match aps_rx.recv().await {
@@ -1463,7 +1595,7 @@ async fn bridge_session(
                             let result = send_imessage(
                                 &im_client,
                                 &conn,
-                                &hub.media,
+                                hub.media(),
                                 preferred.as_deref(),
                                 &participants,
                                 text,
@@ -1473,7 +1605,7 @@ async fn bridge_session(
                             .await;
                             if result.is_ok() {
                                 for a in &attachments {
-                                    hub.media.remove_upload(&a.upload_id);
+                                    hub.media().remove_upload(&a.upload_id);
                                 }
                             }
                             deliver(&hub, &client_id, send_result(client_msg_id, result)).await;
@@ -1688,7 +1820,7 @@ async fn bridge_session(
 }
 
 async fn maybe_trigger_proactive_renewal(
-    hub: &Hub,
+    hub: &Arc<dyn MessageSink>,
     status: &mut AppleStatusTracker,
     renewal: &mut RenewalController,
 ) {
@@ -1724,7 +1856,7 @@ async fn maybe_trigger_proactive_renewal(
 }
 
 async fn start_renewal_with_connected_or_wait(
-    hub: &Hub,
+    hub: &Arc<dyn MessageSink>,
     status: &mut AppleStatusTracker,
     renewal: &mut RenewalController,
     detail: &str,
@@ -1746,7 +1878,7 @@ async fn start_renewal_with_connected_or_wait(
 }
 
 async fn begin_sim_info_request(
-    hub: &Hub,
+    hub: &Arc<dyn MessageSink>,
     status: &mut AppleStatusTracker,
     renewal: &mut RenewalController,
     client_id: String,
@@ -1764,7 +1896,7 @@ async fn begin_sim_info_request(
 }
 
 async fn fail_renewal_attempt(
-    hub: &Hub,
+    hub: &Arc<dyn MessageSink>,
     status: &mut AppleStatusTracker,
     renewal: &mut RenewalController,
     err: String,
@@ -1786,7 +1918,7 @@ async fn fail_renewal_attempt(
 }
 
 async fn finish_phone_renewal(
-    cfg: &Config,
+    cfg: &AppleCoreConfig,
     conn: &APSConnection,
     os_cfg: &dyn OSConfig,
     identity: &IDSNGMIdentity,

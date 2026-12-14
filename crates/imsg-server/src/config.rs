@@ -222,6 +222,30 @@ impl Config {
         self.rcs_dir().join("bootstrap")
     }
 
+    /// Builds a transport-independent `AppleCoreConfig` for `imsg_core::apple`.
+    pub fn apple_core_config(&self) -> imsg_core::sink::AppleCoreConfig {
+        imsg_core::sink::AppleCoreConfig {
+            apple_dir: self.apple_dir.clone(),
+            state_dir: self.state_dir.clone(),
+            renewal_lead_days: self.renewal.lead_days,
+            preferred_handle: self.preferred_handle.clone(),
+            apns_keepalive: imsg_core::sink::ApnsKeepAlivePolicy::ServerFixed { interval_secs: 60 },
+            wakeup: std::sync::Arc::new(imsg_core::sink::NoopWakeupDriver),
+        }
+    }
+
+    /// Builds a transport-independent `RcsCoreConfig` for `imsg_core::rcs`.
+    pub fn rcs_core_config(&self) -> imsg_core::sink::RcsCoreConfig {
+        imsg_core::sink::RcsCoreConfig {
+            rcs_dir: self.rcs_dir(),
+            strip_media_metadata: self.rcs.strip_media_metadata,
+            sanitize_filenames: self.rcs.sanitize_filenames,
+            send_delivery_receipts: self.rcs.send_delivery_receipts,
+            power_mode: imsg_core::sink::RcsPowerMode::AlwaysStream,
+            wakeup: std::sync::Arc::new(imsg_core::sink::NoopWakeupDriver),
+        }
+    }
+
     /// What to type on the phone: `host` for port 443, otherwise `host:port`.
     pub fn phone_address(&self) -> String {
         let port = self

@@ -4,7 +4,7 @@
 //! Supports importing directly from Google Messages' `provisioning_engine_state_cache_*.xml`
 //! (or `bugle.xml`) and live updates pushed from the paired phone via `BODY_RCS_CREDS`.
 
-use crate::config::restrict_permissions;
+use crate::sink::restrict_permissions;
 use crate::rcs::wire::decode_auth_token_payload;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;

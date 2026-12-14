@@ -1,14 +1,17 @@
 use crate::config::{Config, WakeupConfig};
-use crate::proto::{
+use crate::relay::RelayHub;
+use anyhow::{anyhow, Context, Result};
+use async_trait::async_trait;
+use imsg_core::media::MediaStore;
+use imsg_core::proto::{
     bye_reason_name, read_frame, read_frame_max, write_frame, Frame, ACK_TIMEOUT_S, BYE_AUTH_FAILED,
     BYE_BAD_VERSION, BYE_PROTOCOL_ERROR, BYE_REPLACED, BYE_SERVER_SHUTDOWN, FALLBACK_INTERVAL_S,
-    FRAME_HELLO, MEDIA_CHUNK_LEN, PONG_TIMEOUT_S, PROBE_SERVER_IDLE_S, PROTOCOL_VERSION, ROLE_MAIN,
-    ROLE_MEDIA, ROLE_PAIR, ROLE_PROBE, MAX_HANDSHAKE_PAYLOAD_LEN,
+    FRAME_HELLO, MAX_HANDSHAKE_PAYLOAD_LEN, MEDIA_CHUNK_LEN, PONG_TIMEOUT_S, PROBE_SERVER_IDLE_S,
+    PROTOCOL_VERSION, ROLE_MAIN, ROLE_MEDIA, ROLE_PAIR, ROLE_PROBE,
 };
-use crate::media::MediaStore;
-use crate::relay::RelayHub;
-use crate::state::ClientState;
-use anyhow::{anyhow, Context, Result};
+pub use imsg_core::sink::IncomingClientMsg;
+use imsg_core::sink::MessageSink;
+use imsg_core::state::ClientState;
 use log::{debug, info, warn};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
@@ -29,13 +32,6 @@ use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 
 const HANDSHAKE_TIMEOUT_S: u64 = 15;
-
-#[derive(Debug)]
-pub struct IncomingClientMsg {
-    pub client_id: String,
-    pub seq: u64,
-    pub body: Vec<u8>,
-}
 
 #[derive(Debug)]
 enum ConnCmd {
@@ -91,6 +87,33 @@ pub struct Hub {
     connect_tx: broadcast::Sender<String>,
     inner: Mutex<HubInner>,
     pub media: Arc<MediaStore>,
+}
+
+#[async_trait]
+impl MessageSink for Hub {
+    async fn deliver(&self, client_id: &str, body: Vec<u8>) -> Result<()> {
+        Hub::deliver(self, client_id, body).await.map(|_| ())
+    }
+
+    async fn deliver_all(&self, body: Vec<u8>) -> Result<()> {
+        Hub::deliver_all(self, body).await
+    }
+
+    async fn deliver_connected(&self, body: Vec<u8>) {
+        Hub::deliver_connected(self, body).await
+    }
+
+    fn subscribe_connects(&self) -> broadcast::Receiver<String> {
+        Hub::subscribe_connects(self)
+    }
+
+    fn connected_client_ids(&self) -> Vec<String> {
+        Hub::connected_client_ids(self)
+    }
+
+    fn media(&self) -> &Arc<MediaStore> {
+        &self.media
+    }
 }
 
 struct MainRegistration {
@@ -870,7 +893,7 @@ where
                 Frame::MediaGet { id, full, offset } => {
                     let variant = match media.variant(&id, full).await {
                         Ok(v) => v,
-                        Err(e) if crate::media::is_try_later(&e) => {
+                        Err(e) if imsg_core::media::is_try_later(&e) => {
                             // MEDIA_ERR would make the phone give up on the attachment for good
                             // ("couldn't download"); a closed connection makes it try again later.
                             warn!(

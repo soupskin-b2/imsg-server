@@ -9,15 +9,15 @@
 use crate::body::{
     AppBody, REG_STATE_NEEDS_PHONE, REG_STATE_OK, SETUP_NEED_SIM, SETUP_READY,
 };
-use crate::push::{Hub, IncomingClientMsg};
 use crate::rcs::{self, RcsHandle};
+use crate::sink::{IncomingClientMsg, MessageSink};
 use log::{info, warn};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub const RCS_1TO1_GUID: &str = "rcs:1to1";
 
-async fn deliver(hub: &Hub, client_id: &str, body: AppBody) {
+async fn deliver(hub: &Arc<dyn MessageSink>, client_id: &str, body: AppBody) {
     match body.encode() {
         Ok(encoded) => {
             if let Err(e) = hub.deliver(client_id, encoded).await {
@@ -30,7 +30,7 @@ async fn deliver(hub: &Hub, client_id: &str, body: AppBody) {
 
 /// Routes incoming phone messages between Apple (optional) and Google RCS (optional).
 pub async fn run_router(
-    hub: Arc<Hub>,
+    hub: Arc<dyn MessageSink>,
     apple_tx: Option<mpsc::Sender<IncomingClientMsg>>,
     rcs: Option<RcsHandle>,
     mut incoming_rx: mpsc::Receiver<IncomingClientMsg>,

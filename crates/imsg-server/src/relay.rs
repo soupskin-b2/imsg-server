@@ -78,12 +78,8 @@ pub fn enable_keepalive(stream: &tokio::net::TcpStream, peer: SocketAddr) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RelayStatus {
-    pub provider_connected: bool,
-    pub provider_code: Option<String>,
-    pub last_answered_ms: Option<u64>,
-}
+pub use imsg_core::sink::RelayStatus;
+use imsg_core::sink::RelayStatusSource;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProviderStore {
@@ -311,6 +307,19 @@ impl RelayHub {
     pub fn subscribe_status(&self) -> watch::Receiver<RelayStatus> {
         self.status_tx.subscribe()
     }
+}
+
+impl RelayStatusSource for RelayHub {
+    fn status(&self) -> RelayStatus {
+        RelayHub::status(self)
+    }
+
+    fn subscribe_status(&self) -> watch::Receiver<RelayStatus> {
+        RelayHub::subscribe_status(self)
+    }
+}
+
+impl RelayHub {
 
     /// Binds an internal HTTP/1.1 bridge listener on `127.0.0.1:0` and returns `(base_url, bearer_token)`.
     pub async fn start_internal_bridge(self: &Arc<Self>) -> Result<(String, String)> {
@@ -464,7 +473,7 @@ impl RelayHub {
                 return empty_response(StatusCode::NOT_FOUND);
             };
             let bearer = extract_bearer(&req);
-            return crate::rcs::bootstrap::handle_http_get(
+            return crate::bootstrap::handle_http_get(
                 &path,
                 bearer,
                 ph,

@@ -1046,11 +1046,11 @@ mod tests {
                 ],
             },
             AppBody::RcsCreds {
-                json: "{\"msisdn\":\"+16027180316\"}".into(),
+                json: "{\"msisdn\":\"+15550100199\"}".into(),
             },
             AppBody::RcsStatus {
                 connected: true,
-                msisdn: "+16027180316".into(),
+                msisdn: "+15550100199".into(),
                 expires_at_ms: 1_800_000_000_000,
                 state: REG_STATE_OK,
                 detail: "Connected".into(),

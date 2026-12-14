@@ -1,0 +1,207 @@
+diff --git a/src/aps.rs b/src/aps.rs
+index 90f0e46..f300528 100644
+--- a/src/aps.rs
++++ b/src/aps.rs
+@@ -612,6 +612,7 @@ pub struct APSChannel {
+ pub enum APSMessage {
+     SetState {
+         state: u8,
++        interval: i64,
+     },
+     Notification {
+         id: i32,
+@@ -662,12 +663,12 @@ pub enum APSMessage {
+ impl APSMessage {
+     fn to_packed_raw(&self) -> APSPackedMessage {
+         match self {
+-            Self::SetState { state } => {
++            Self::SetState { state, interval } => {
+                 APSPackedMessage {
+                     command: 0x14,
+                     attributes: vec![
+                         APSPackedAttribute { id: vec![1], value: APSPackedValue::Int(*state as i64), cached: false },
+-                        APSPackedAttribute { id: vec![2], value: APSPackedValue::Int(0x7FFFFFFF), cached: false }, // interval
++                        APSPackedAttribute { id: vec![2], value: APSPackedValue::Int(*interval), cached: false }, // interval
+                     ]
+                 }
+             },
+@@ -754,13 +755,13 @@ impl APSMessage {
+ 
+     fn to_raw(&self) -> APSRawMessage {
+         match self {
+-            Self::SetState { state } => {
++            Self::SetState { state, interval } => {
+                 APSRawMessage {
+                     command: 0x14,
+                     length: 0,
+                     body: vec![
+                         APSRawField { id: 1, value: state.to_be_bytes().to_vec(), length: 0 },
+-                        APSRawField { id: 2, value: 0x7FFFFFFFu32.to_be_bytes().to_vec(), length: 0 },
++                        APSRawField { id: 2, value: (*interval as u32).to_be_bytes().to_vec(), length: 0 },
+                     ]
+                 }
+             },
+@@ -851,7 +852,8 @@ impl APSMessage {
+     fn from_packed(packed: APSPackedMessage) -> Option<Self> {
+         match packed.command {
+             0x14 => Some(Self::SetState {
+-                state: *packed.get_field(1).unwrap().as_int() as u8
++                state: *packed.get_field(1).unwrap().as_int() as u8,
++                interval: packed.get_field(2).map(|f| *f.as_int()).unwrap_or(0x7FFFFFFF),
+             }),
+             0xa => Some(Self::Notification {
+                 id: *packed.get_field(4).unwrap().as_int() as i32,
+@@ -894,7 +896,8 @@ impl APSMessage {
+     fn from_raw(raw: APSRawMessage) -> Option<Self> {
+         match raw.command {
+             0x14 => Some(Self::SetState {
+-                state: u8::from_be_bytes(raw.get_field(1).unwrap().try_into().unwrap())
++                state: u8::from_be_bytes(raw.get_field(1).unwrap().try_into().unwrap()),
++                interval: raw.get_field(2).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes).map(|v| v as i64).unwrap_or(0x7FFFFFFF),
+             }),
+             0xa => Some(Self::Notification {
+                 id: i32::from_be_bytes(raw.get_field(4).unwrap().try_into().unwrap()),
+@@ -1076,6 +1079,28 @@ impl Drop for APSInterestToken {
+     }
+ }
+ 
++#[derive(Debug, Clone, Copy)]
++pub struct APSKeepAliveConfig {
++    /// Keepalive ping interval in seconds (60s default; 300..1500s on mobile).
++    pub interval_secs: u64,
++    /// Interval advertised in `SetState` (0x14) attribute 2 (`0x7FFFFFFF` for desktop/server,
++    /// or negotiated keepalive interval in seconds on mobile).
++    pub state_interval: i64,
++    /// When true, suppresses rustpush's internal periodic ping task so the host (e.g. Android
++    /// AlarmManager) drives keepalive pings explicitly via `APSConnectionResource::ping_now()`.
++    pub external_driver: bool,
++}
++
++impl Default for APSKeepAliveConfig {
++    fn default() -> Self {
++        Self {
++            interval_secs: 60,
++            state_interval: 0x7FFFFFFF,
++            external_driver: false,
++        }
++    }
++}
++
+ pub struct APSConnectionResource {
+     pub os_config: Arc<dyn OSConfig>,
+     pub state: DebugRwLock<APSState>,
+@@ -1086,6 +1111,7 @@ pub struct APSConnectionResource {
+     topics: mpsc::Sender<(Vec<String>, bool)>,
+     current_topics: DebugMutex<Vec<String>>,
+     sub_counter: AtomicU32,
++    keepalive_state: DebugMutex<(u8, i64)>,
+ }
+ 
+ const APNS_PORT: u16 = 5223;
+@@ -1182,6 +1208,14 @@ pub type APSConnection = Arc<ResourceManager<APSConnectionResource>>;
+ impl APSConnectionResource {
+ 
+     pub async fn new(config: Arc<dyn OSConfig>, state: Option<APSState>) -> (APSConnection, Option<PushError>) {
++        Self::new_with_keepalive(config, state, APSKeepAliveConfig::default()).await
++    }
++
++    pub async fn new_with_keepalive(
++        config: Arc<dyn OSConfig>,
++        state: Option<APSState>,
++        keepalive: APSKeepAliveConfig,
++    ) -> (APSConnection, Option<PushError>) {
+         let (messages_cont, _) = broadcast::channel(9999);
+         let (topics_sender, mut topics_receiver) = mpsc::channel(32);
+         let connection = Arc::new(APSConnectionResource {
+@@ -1194,6 +1228,7 @@ impl APSConnectionResource {
+             topics: topics_sender,
+             sub_counter: AtomicU32::new(1),
+             current_topics: DebugMutex::new(vec![]),
++            keepalive_state: DebugMutex::new((1, keepalive.state_interval)),
+         });
+         
+         let result = connection.generate().await;
+@@ -1231,22 +1266,20 @@ impl APSConnectionResource {
+             }
+         });
+ 
+-        // auto ping
+-        let keep_alive_ref = Arc::downgrade(&resource);
+-        tokio::spawn(async move {
+-            let mut interval = tokio::time::interval(Duration::from_secs(60));
+-            loop {
+-                interval.tick().await;
+-
+-                let Some(upgrade) = keep_alive_ref.upgrade() else { break };
+-                let waiter = upgrade.subscribe().await;
+-                if let Ok(_) = upgrade.send(APSMessage::Ping).await {
+-                    let _ = upgrade.wait_for_timeout(waiter, |msg| {
+-                        if let APSMessage::Pong = msg { Some(()) } else { None }
+-                    }).await;
++        // auto ping (skipped when an external sleep-aware scheduler such as Android AlarmManager drives pings)
++        if !keepalive.external_driver {
++            let keep_alive_ref = Arc::downgrade(&resource);
++            let ping_secs = keepalive.interval_secs.max(30);
++            tokio::spawn(async move {
++                let mut interval = tokio::time::interval(Duration::from_secs(ping_secs));
++                loop {
++                    interval.tick().await;
++
++                    let Some(upgrade) = keep_alive_ref.upgrade() else { break };
++                    let _ = upgrade.ping_now().await;
+                 }
+-            }
+-        });
++            });
++        }
+ 
+         let topic_manager = Arc::downgrade(&resource);
+         tokio::spawn(async move {
+@@ -1335,7 +1368,8 @@ impl APSConnectionResource {
+ 
+         drop(state);
+         info!("Sending");
+-        self.send(APSMessage::SetState { state: 1 }).await?;
++        let (ka_state, ka_interval) = *self.keepalive_state.lock().await;
++        self.send(APSMessage::SetState { state: ka_state, interval: ka_interval }).await?;
+         info!("Updating topics");
+         self.filter(&*self.current_topics.lock().await, &[], &[], &[]).await?; // not much we can do
+         info!("Updated");
+@@ -1343,6 +1377,24 @@ impl APSConnectionResource {
+         Ok(())
+     }
+ 
++    /// Sends an APNs `SetState` (0x14) update with active/background state and negotiated
++    /// keepalive interval (seconds) so Apple's courier honors longer mobile keepalive windows.
++    pub async fn set_power_state(&self, active: bool, interval_secs: u32) -> Result<(), PushError> {
++        let state = if active { 1 } else { 2 };
++        let interval = interval_secs as i64;
++        *self.keepalive_state.lock().await = (state, interval);
++        self.send(APSMessage::SetState { state, interval }).await
++    }
++
++    /// Sends one APNs `Ping` (0x0c) and waits for `Pong` (0x0d), forcing a reconnect on timeout.
++    pub async fn ping_now(&self) -> Result<(), PushError> {
++        let waiter = self.subscribe().await;
++        self.send(APSMessage::Ping).await?;
++        self.wait_for_timeout(waiter, |msg| {
++            if let APSMessage::Pong = msg { Some(()) } else { None }
++        }).await
++    }
++
+     pub async fn send_message(&self, topic: &str, data: impl Serialize, id: Option<i32>) -> Result<(), PushError> {
+         let my_id = id.unwrap_or_else(|| new_aps_id());
+         self.send(APSMessage::Notification {
+diff --git a/src/lib.rs b/src/lib.rs
+index c429246..04bf2fb 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -40,7 +40,7 @@ pub use icloud_auth::{DefaultAnisetteProvider, GenerateVerificationTokenRequest,
+ pub use util::{DebugRwLock, DebugMutex};
+ use activation::ActivationInfo;
+ pub use activation::set_fairplay_keys;
+-pub use aps::{APSConnectionResource, APSConnection, APSMessage, APSState};
++pub use aps::{APSConnectionResource, APSConnection, APSKeepAliveConfig, APSMessage, APSState};
+ use async_trait::async_trait;
+ pub use auth::{request_update_account, UpdateAccountFinish};
+ pub use mmcs::{FileContainer, prepare_put};

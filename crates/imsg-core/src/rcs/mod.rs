@@ -7,7 +7,6 @@
 //! RCS message IDs and group GUIDs are namespaced with the `"rcs:"` prefix so Apple iMessage
 //! and Google RCS can coexist in the same `imsg-server` and phone database with zero collisions.
 
-pub mod bootstrap;
 pub mod copper;
 pub mod cpim;
 pub mod creds;
@@ -22,8 +21,6 @@ use crate::body::{
     AppBody, InAttachment, OutAttachment, GROUP_PARTICIPANTS, GROUP_RENAMED, REG_STATE_FAILED,
     REG_STATE_NEEDS_PHONE, REG_STATE_OK,
 };
-use crate::config::Config;
-use crate::push::Hub;
 use crate::rcs::copper::UploadPrivacy;
 use crate::rcs::cpim::{DecodedRcsContent, MIME_E2EE};
 use crate::rcs::creds::{normalize_e164, now_epoch_ms, RcsCredentials};
@@ -43,12 +40,14 @@ use crate::rcs::wire::{
     PeerPreKeyBundle, ReceiveEvent, TachygramMessage, TachyonId, MSG_CLASS_EPHEMERAL,
     MSG_CLASS_USER, MSG_TYPE_GROUP, ONLINE_STATUS_OFFLINE, ONLINE_STATUS_ONLINE,
 };
+use crate::sink::{MessageSink, RcsCoreConfig, RcsPowerMode, WakeupDriver};
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, RwLock};
@@ -200,7 +199,7 @@ struct PeerCap {
 #[derive(Clone)]
 pub struct RcsHandle {
     rcs_dir: PathBuf,
-    hub: Arc<Hub>,
+    hub: Arc<dyn MessageSink>,
     creds: Arc<RwLock<Option<RcsCredentials>>>,
     e2ee: Arc<tokio::sync::Mutex<E2eeStore>>,
     mls: Arc<tokio::sync::Mutex<MlsEngine>>,
@@ -211,11 +210,15 @@ pub struct RcsHandle {
     strip_media_metadata: bool,
     sanitize_filenames: bool,
     send_delivery_receipts: bool,
+    power_mode: RcsPowerMode,
+    wakeup: Arc<dyn WakeupDriver>,
+    screen_interactive: Arc<AtomicBool>,
+    active_boost_until_ms: Arc<AtomicU64>,
 }
 
 impl RcsHandle {
-    pub fn new(cfg: &Config, hub: Arc<Hub>) -> Result<(Self, mpsc::Receiver<()>)> {
-        let rcs_dir = cfg.rcs_dir();
+    pub fn new(cfg: &RcsCoreConfig, hub: Arc<dyn MessageSink>) -> Result<(Self, mpsc::Receiver<()>)> {
+        let rcs_dir = cfg.rcs_dir.clone();
         std::fs::create_dir_all(&rcs_dir)?;
         let initial_creds = RcsCredentials::load(&rcs_dir)?;
         let e2ee_store = E2eeStore::load(&rcs_dir).unwrap_or_default();
@@ -241,7 +244,7 @@ impl RcsHandle {
                 detail: "Waiting for RCS credentials".into(),
             },
         };
-        let (reload_tx, reload_rx) = mpsc::channel(8);
+        let (reload_tx, reload_rx) = mpsc::channel(16);
         Ok((
             Self {
                 rcs_dir,
@@ -253,12 +256,54 @@ impl RcsHandle {
                 cap_cache: Arc::new(RwLock::new(HashMap::new())),
                 status: Arc::new(RwLock::new(initial_status)),
                 reload_tx,
-                strip_media_metadata: cfg.rcs.strip_media_metadata,
-                sanitize_filenames: cfg.rcs.sanitize_filenames,
-                send_delivery_receipts: cfg.rcs.send_delivery_receipts,
+                strip_media_metadata: cfg.strip_media_metadata,
+                sanitize_filenames: cfg.sanitize_filenames,
+                send_delivery_receipts: cfg.send_delivery_receipts,
+                power_mode: cfg.power_mode,
+                wakeup: Arc::clone(&cfg.wakeup),
+                screen_interactive: Arc::new(AtomicBool::new(true)),
+                active_boost_until_ms: Arc::new(AtomicU64::new(0)),
             },
             reload_rx,
         ))
+    }
+
+    /// Updates screen interactivity for `RcsPowerMode::PowerAware`: switches between live
+    /// `ReceiveMessages` streaming (screen on) and `AlarmManager`-driven `PullMessages` (screen off).
+    pub fn set_screen_interactive(&self, interactive: bool) {
+        let prev = self.screen_interactive.swap(interactive, Ordering::SeqCst);
+        if prev != interactive {
+            info!("[rcs] screen interactive={} (power_mode={:?})", interactive, self.power_mode);
+            let _ = self.reload_tx.try_send(());
+        }
+    }
+
+    /// Triggers an immediate `PullMessages` check (called when Android's `AlarmManager` fires
+    /// the `"rcs_poll"` wakeup during screen-off Doze).
+    pub fn trigger_pull_now(&self) {
+        let _ = self.reload_tx.try_send(());
+    }
+
+    /// Extends live streaming for 60s after an outgoing send so immediate replies arrive instantly.
+    pub fn note_outgoing_activity(&self) {
+        if matches!(self.power_mode, RcsPowerMode::PowerAware { .. }) {
+            self.active_boost_until_ms
+                .store(now_epoch_ms().saturating_add(60_000), Ordering::SeqCst);
+            let _ = self.reload_tx.try_send(());
+        }
+    }
+
+    fn should_stream(&self) -> bool {
+        match self.power_mode {
+            RcsPowerMode::AlwaysStream => true,
+            RcsPowerMode::PowerAware { .. } => {
+                if self.screen_interactive.load(Ordering::SeqCst) {
+                    true
+                } else {
+                    now_epoch_ms() < self.active_boost_until_ms.load(Ordering::SeqCst)
+                }
+            }
+        }
     }
 
     pub async fn status(&self) -> RcsStatusSnapshot {
@@ -821,6 +866,7 @@ impl RcsHandle {
         if creds.is_expired() {
             bail!("RCS credentials expired");
         }
+        self.note_outgoing_activity();
         let tok = creds.active_auth_token()?;
         let (host, port) = creds.host_and_port()?;
         let self_id = TachyonId::phone(&creds.msisdn);
@@ -864,12 +910,12 @@ impl RcsHandle {
         for (idx, att) in attachments.iter().enumerate() {
             let prepared = self
                 .hub
-                .media
+                .media()
                 .prepare_outgoing(&att.upload_id, &att.name, &att.mime, false)
                 .await?;
             let clean_audio = if self.strip_media_metadata {
                 self.hub
-                    .media
+                    .media()
                     .strip_passthrough_audio_metadata(&prepared.path, &prepared.mime)
                     .await
             } else {
@@ -878,7 +924,7 @@ impl RcsHandle {
             let upload_path = clean_audio.as_deref().unwrap_or(&prepared.path);
             let thumb = self
                 .hub
-                .media
+                .media()
                 .make_thumbnail_jpeg(upload_path, &prepared.mime)
                 .await;
 
@@ -907,7 +953,7 @@ impl RcsHandle {
                 if let Some(ref cp) = clean_audio {
                     let _ = std::fs::remove_file(cp);
                 }
-                self.hub.media.remove_upload(&att.upload_id);
+                self.hub.media().remove_upload(&att.upload_id);
 
                 let ft_meta = crate::rcs::e2ee::ScytaleFtMeta {
                     key_material: key_mat,
@@ -950,7 +996,7 @@ impl RcsHandle {
                     let _ = std::fs::remove_file(cp);
                 }
                 let uploaded = upload_res?;
-                self.hub.media.remove_upload(&att.upload_id);
+                self.hub.media().remove_upload(&att.upload_id);
                 copper::build_ft_http_xml(&uploaded)
             };
 
@@ -1662,7 +1708,7 @@ impl RcsHandle {
                             }
                         }
                         if decrypt_ok {
-                            match self.hub.media.register_local(&final_file, &ft.file_name, &ft.mime_type) {
+                            match self.hub.media().register_local(&final_file, &ft.file_name, &ft.mime_type) {
                                 Ok(att) => attachments.push(att),
                                 Err(e) => {
                                     warn!("[rcs] MediaStore register_local failed for {}: {:#}", ft.file_name, e);
@@ -1702,7 +1748,7 @@ impl RcsHandle {
                 let _ = std::fs::create_dir_all(&tmp_dir);
                 let tmp_file = tmp_dir.join(&name);
                 if std::fs::write(&tmp_file, &data).is_ok() {
-                    match self.hub.media.register_local(&tmp_file, &name, "text/vcard") {
+                    match self.hub.media().register_local(&tmp_file, &name, "text/vcard") {
                         Ok(att) => attachments.push(att),
                         Err(e) => {
                             warn!("[rcs] MediaStore register_local failed for vCard {}: {:#}", name, e);
@@ -1955,8 +2001,13 @@ pub async fn run_rcs(handle: RcsHandle, mut reload_rx: mpsc::Receiver<()>) -> Re
         };
 
         // 1. Pull any messages queued while offline
+        let is_power_aware = matches!(handle.power_mode, RcsPowerMode::PowerAware { .. });
+        if is_power_aware {
+            handle.wakeup.acquire_wakelock("rcs_poll", 15_000);
+        }
         let pull_req = encode_pull_messages_req(&tok);
-        match grpc_unary(&host, port, PATH_PULL, &pull_req).await {
+        let pull_res = grpc_unary(&host, port, PATH_PULL, &pull_req).await;
+        match pull_res {
             Ok(resp) => {
                 if let Ok((msgs, _)) = decode_pull_messages_resp(&resp) {
                     if !msgs.is_empty() {
@@ -1984,6 +2035,10 @@ pub async fn run_rcs(handle: RcsHandle, mut reload_rx: mpsc::Receiver<()>) -> Re
                         },
                     )
                     .await;
+                if is_power_aware {
+                    handle.wakeup.schedule_wakeup("rcs_poll", backoff.as_millis() as u64);
+                    handle.wakeup.release_wakelock("rcs_poll");
+                }
                 tokio::select! {
                     r = reload_rx.recv() => {
                         if r.is_none() { return Ok(()); }
@@ -1995,6 +2050,33 @@ pub async fn run_rcs(handle: RcsHandle, mut reload_rx: mpsc::Receiver<()>) -> Re
                 }
                 continue;
             }
+        }
+
+        // In mobile PowerAware mode when screen is off and no recent send boost is active,
+        // skip opening the 10s-Pong ReceiveMessages stream; schedule an AlarmManager wakeup
+        // for the next PullMessages check and let the CPU enter deep sleep.
+        if let RcsPowerMode::PowerAware { sleep_poll_secs } = handle.power_mode {
+            if !handle.should_stream() {
+                backoff = Duration::from_secs(2);
+                let state = if creds.needs_refresh() {
+                    REG_STATE_NEEDS_PHONE
+                } else {
+                    REG_STATE_OK
+                };
+                handle.set_status(true, state, "Connected (battery saver)").await;
+                let poll_s = sleep_poll_secs.max(30);
+                handle.wakeup.schedule_wakeup("rcs_poll", poll_s * 1000);
+                handle.wakeup.release_wakelock("rcs_poll");
+                tokio::select! {
+                    r = reload_rx.recv() => {
+                        if r.is_none() { return Ok(()); }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(poll_s)) => {}
+                }
+                continue;
+            }
+            handle.wakeup.cancel_wakeup("rcs_poll");
+            handle.wakeup.release_wakelock("rcs_poll");
         }
 
         // 2. Open ReceiveMessages persistent server-streaming RPC
@@ -2049,10 +2131,29 @@ pub async fn run_rcs(handle: RcsHandle, mut reload_rx: mpsc::Receiver<()>) -> Re
         handle.bootstrap_mls_if_configured(&creds, &tok).await;
 
         loop {
+            let boost_sleep = async {
+                if matches!(handle.power_mode, RcsPowerMode::PowerAware { .. })
+                    && !handle.screen_interactive.load(Ordering::SeqCst)
+                {
+                    let until = handle.active_boost_until_ms.load(Ordering::SeqCst);
+                    let rem = until.saturating_sub(now_epoch_ms());
+                    tokio::time::sleep(Duration::from_millis(rem.max(500))).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
+                _ = boost_sleep => {
+                    info!("[rcs] post-send active window elapsed while screen off; switching to battery-saver polling");
+                    break;
+                }
                 r = reload_rx.recv() => {
                     if r.is_none() { return Ok(()); }
-                    info!("[rcs] credentials updated; reconnecting ReceiveMessages stream");
+                    if !handle.should_stream() {
+                        info!("[rcs] screen off; closing ReceiveMessages stream to preserve battery");
+                    } else {
+                        info!("[rcs] credentials/state updated; reconnecting ReceiveMessages stream");
+                    }
                     break;
                 }
                 frame = stream.next_message(STREAM_IDLE_TIMEOUT) => {

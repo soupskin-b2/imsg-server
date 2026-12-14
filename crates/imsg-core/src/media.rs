@@ -1337,7 +1337,7 @@ mod tests {
             eprintln!("ffmpeg not installed; skipping");
             return;
         }
-        let caf = include_bytes!("../testdata/audio_message_opus.caf").to_vec();
+        let caf = include_bytes!("../../../testdata/audio_message_opus.caf").to_vec();
         let (store, dir) = temp_store();
         let att = sample_attachment(AttachmentType::Inline(caf.clone()));
         let r = store.register_incoming(&att, true, false).unwrap();
@@ -1392,7 +1392,7 @@ mod tests {
             eprintln!("ffmpeg not installed; skipping");
             return;
         }
-        let heic = include_bytes!("../testdata/tiled_photo.heic").to_vec();
+        let heic = include_bytes!("../../../testdata/tiled_photo.heic").to_vec();
         let ffmpeg_joins_tiles = ffmpeg_version().map_or(false, |v| v >= (8, 1));
         for libheif in [true, false] {
             let dir = std::env::temp_dir().join(format!("imsg-media-test-{}", Uuid::new_v4()));

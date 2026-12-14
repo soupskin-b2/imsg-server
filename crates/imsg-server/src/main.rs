@@ -1,24 +1,22 @@
-mod apple;
-mod body;
+mod bootstrap;
 mod config;
-mod fairplay;
-mod media;
 mod pairing;
-mod proto;
 mod push;
-mod rcs;
 mod relay;
-mod router;
-mod state;
 
-use crate::body::{
-    AppBody, REG_STATE_NEEDS_PHONE, REG_STATE_OK, SETUP_NEED_SIM, SETUP_READY, SETUP_WAITING_SMS,
-};
 use crate::config::Config;
 use crate::push::{Hub, IncomingClientMsg};
 use crate::relay::RelayHub;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use imsg_core::apple;
+use imsg_core::body::{
+    self, AppBody, REG_STATE_NEEDS_PHONE, REG_STATE_OK, SETUP_NEED_SIM, SETUP_READY,
+    SETUP_WAITING_SMS,
+};
+use imsg_core::rcs;
+use imsg_core::router;
+use imsg_core::sink::{MessageSink, RelayStatusSource};
 use log::{info, warn};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -694,15 +692,18 @@ async fn run_server(cfg: Config, no_apple: bool) -> Result<()> {
         });
         push::run_listeners(&cfg, hub, relay, incoming_tx).await
     } else if !cfg.rcs.enabled {
-        let apple_hub = Arc::clone(&hub);
-        let apple_relay = Arc::clone(&relay);
+        let apple_hub: Arc<dyn MessageSink> = hub.clone();
+        let apple_relay: Arc<dyn RelayStatusSource> = relay.clone();
+        let apple_cfg = cfg.apple_core_config();
         let push_fut = push::run_listeners(&cfg, hub, relay, incoming_tx);
-        let apple_fut = apple::run_apple(&cfg, apple_hub, apple_relay, internal_relay, incoming_rx);
+        let apple_fut = apple::run_apple(&apple_cfg, apple_hub, apple_relay, internal_relay, incoming_rx);
         tokio::try_join!(push_fut, apple_fut)?;
         Ok(())
     } else {
         // Multi-provider mode: Google RCS enabled (optionally alongside Apple iMessage).
-        let (rcs_handle, rcs_reload_rx) = rcs::RcsHandle::new(&cfg, Arc::clone(&hub))?;
+        let rcs_hub: Arc<dyn MessageSink> = hub.clone();
+        let rcs_cfg = cfg.rcs_core_config();
+        let (rcs_handle, rcs_reload_rx) = rcs::RcsHandle::new(&rcs_cfg, rcs_hub)?;
         let rcs_handle_for_loop = rcs_handle.clone();
         tokio::spawn(async move {
             if let Err(e) = rcs::run_rcs(rcs_handle_for_loop, rcs_reload_rx).await {
@@ -713,9 +714,9 @@ async fn run_server(cfg: Config, no_apple: bool) -> Result<()> {
         let apple_enabled = cfg.apple.enabled && !no_apple;
         let apple_tx = if apple_enabled {
             let (atx, arx) = mpsc::channel::<IncomingClientMsg>(256);
-            let apple_cfg = cfg.clone();
-            let apple_hub = Arc::clone(&hub);
-            let apple_relay = Arc::clone(&relay);
+            let apple_cfg = cfg.apple_core_config();
+            let apple_hub: Arc<dyn MessageSink> = hub.clone();
+            let apple_relay: Arc<dyn RelayStatusSource> = relay.clone();
             tokio::spawn(async move {
                 if let Err(e) =
                     apple::run_apple(&apple_cfg, apple_hub, apple_relay, internal_relay, arx).await
@@ -729,7 +730,7 @@ async fn run_server(cfg: Config, no_apple: bool) -> Result<()> {
             None
         };
 
-        let router_hub = Arc::clone(&hub);
+        let router_hub: Arc<dyn MessageSink> = hub.clone();
         tokio::spawn(async move {
             router::run_router(router_hub, apple_tx, Some(rcs_handle), incoming_rx).await;
         });
@@ -911,7 +912,7 @@ async fn main() -> Result<()> {
             let dir = cfg.rcs_bootstrap_dir();
             match action {
                 RcsBootstrapAction::Status => {
-                    rcs::bootstrap::print_status(&dir)?;
+                    bootstrap::print_status(&dir)?;
                 }
                 RcsBootstrapAction::Import {
                     dir: src_dir,
@@ -922,7 +923,7 @@ async fn main() -> Result<()> {
                 } => {
                     if let Some(sd) = src_dir {
                         println!("Staging RCS bootstrap APKs into {} ...", dir.display());
-                        rcs::bootstrap::stage_from_dir(&dir, &sd, allow_unpinned)?;
+                        bootstrap::stage_from_dir(&dir, &sd, allow_unpinned)?;
                     } else if gsf.is_some() || gms.is_some() || bugle.is_some() {
                         println!("Staging RCS bootstrap APKs into {} ...", dir.display());
                         for (name, opt_path) in [
@@ -931,8 +932,8 @@ async fn main() -> Result<()> {
                             ("bugle_bootstrap.apk", bugle),
                         ] {
                             if let Some(p) = opt_path {
-                                let spec = rcs::bootstrap::lookup_spec(name).unwrap();
-                                let (size, sha) = rcs::bootstrap::stage_single_apk(
+                                let spec = bootstrap::lookup_spec(name).unwrap();
+                                let (size, sha) = bootstrap::stage_single_apk(
                                     &dir,
                                     spec,
                                     &p,
@@ -952,16 +953,16 @@ async fn main() -> Result<()> {
                         );
                     }
                     println!();
-                    rcs::bootstrap::print_status(&dir)?;
+                    bootstrap::print_status(&dir)?;
                 }
                 RcsBootstrapAction::Fetch {
                     base_url,
                     allow_unpinned,
                 } => {
                     println!("Fetching RCS bootstrap APKs into {} ...", dir.display());
-                    rcs::bootstrap::fetch_from_base_url(&dir, &base_url, allow_unpinned).await?;
+                    bootstrap::fetch_from_base_url(&dir, &base_url, allow_unpinned).await?;
                     println!();
-                    rcs::bootstrap::print_status(&dir)?;
+                    bootstrap::print_status(&dir)?;
                 }
             }
         }

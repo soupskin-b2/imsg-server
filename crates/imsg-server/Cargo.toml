@@ -1,0 +1,37 @@
+[package]
+name = "imsg-server"
+version = "0.1.0"
+edition = "2021"
+description = "iMessage + RCS bridge server for flip phones: wraps imsg-core behind a low-power port 443 TLS push listener and built-in iPhone registration relay"
+license = "AGPL-3.0-only"
+
+[dependencies]
+imsg-core = { path = "../imsg-core" }
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"
+rustls = "0.23"
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+sha2 = "0.10"
+rand = "0.8"
+hex = "0.4"
+base64 = "0.22"
+hmac = "0.12"
+uuid = { version = "1", features = ["v4"] }
+subtle = "2"
+hyper = { version = "0.14", features = ["http1", "server", "runtime", "stream"] }
+tokio-tungstenite = "0.20"
+futures-util = "0.3"
+socket2 = "0.5"
+bytes = "1"
+reqwest = { version = "0.11", default-features = false, features = ["rustls-tls"] }
+
+[dev-dependencies]
+rustpush = { path = "../../third_party/rustpush", default-features = false, features = ["remote-anisette-v3"] }
