@@ -539,6 +539,11 @@ pub async fn run_listeners(
         let hub = Arc::clone(&hub);
         let relay = Arc::clone(&relay);
         let incoming_tx = incoming_tx.clone();
+        let rcs_bootstrap_dir = if cfg.rcs.enabled {
+            Some(cfg.rcs_bootstrap_dir())
+        } else {
+            None
+        };
 
         join_handles.push(tokio::spawn(async move {
             loop {
@@ -548,6 +553,7 @@ pub async fn run_listeners(
                         let hub = Arc::clone(&hub);
                         let relay = Arc::clone(&relay);
                         let incoming_tx = incoming_tx.clone();
+                        let rcs_bootstrap_dir = rcs_bootstrap_dir.clone();
                         tokio::spawn(async move {
                             if let Err(e) = handle_tcp_conn(
                                 stream,
@@ -556,6 +562,7 @@ pub async fn run_listeners(
                                 hub,
                                 relay,
                                 incoming_tx,
+                                rcs_bootstrap_dir,
                             )
                             .await
                             {
@@ -643,6 +650,7 @@ async fn handle_tcp_conn(
     hub: Arc<Hub>,
     relay: Arc<RelayHub>,
     incoming_tx: mpsc::Sender<IncomingClientMsg>,
+    rcs_bootstrap_dir: Option<PathBuf>,
 ) -> Result<()> {
     // Spec §2: Set TCP_NODELAY and leave OS TCP keepalives disabled (default off).
     stream.set_nodelay(true)?;
@@ -674,7 +682,9 @@ async fn handle_tcp_conn(
     if first[0] == FRAME_HELLO {
         handle_stream(prefixed, peer, hub, incoming_tx).await
     } else if first[0].is_ascii_uppercase() {
-        relay.handle_http_conn(prefixed, peer).await
+        relay
+            .handle_http_conn_with_rcs(prefixed, peer, Some(hub), rcs_bootstrap_dir)
+            .await
     } else {
         debug!("{} sent unexpected leading byte 0x{:02x}; closing", peer, first[0]);
         Ok(())

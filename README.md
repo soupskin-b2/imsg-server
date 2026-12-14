@@ -118,7 +118,7 @@ sudo imsg-server pair
 `pair` prints a pairing code and starts the server. Both `init` and `pair` use `config.toml` in the
 current folder; pass `-c /path/to/config.toml` to use another.
 
-On the phone, open **Messages > Settings > Advanced settings > Apple (iMessage) settings**, enter
+On the phone, open **Messages > Settings > Advanced settings > Modern messaging**, enter
 the server name and the code, and choose **Pair**. The phone then registers your number by itself;
 it shows **iMessage is ready** when done.
 
@@ -177,8 +177,8 @@ sudo systemctl enable --now imsg-server
 
 ## Google RCS (Tachygram)
 
-`imsg-server` also includes an optional Google RCS provider backend that shares the same TLS push
-connection and binary protocol with Messages Improved. You can run Apple-only (default), RCS-only,
+`imsg-server` also includes a built-in Google RCS provider backend that shares the same TLS push
+connection and binary protocol with Messages Improved. You can run Apple-only, RCS-only,
 or both Apple iMessage and Google RCS simultaneously (Messages Improved prefers iMessage when a
 recipient supports both, falls back to RCS for RCS-capable numbers, and uses carrier SMS/MMS
 otherwise).
@@ -194,11 +194,15 @@ Supported RCS features:
   unwrapping for iOS 18+ and carrier RCS interop.
 - **Scytale (Signal Protocol v3) E2EE** (`X3DH` + `Double Ratchet` + `MediaDecryptor`) when the
   device's Scytale identity and prekeys are imported from `bugle_db`.
-- **Credential sync**: Messages Improved automatically scrubs and syncs fresh Tachygram/Copper
-  credentials over the authenticated TLS link (and you can trigger a sync from the **RCS** row in
-  Settings).
+- **Clean-device one-time setup + pure-HTTPS renewal**: Messages Improved bundles the OS-side
+  `GmsCompatShim` directly in its Magisk module and downloads the 3 temporary Google bootstrap APKs
+  on demand from your paired `imsg-server` over authenticated TLS (`GET /rcs-bootstrap/<name>`).
+  After first-time registration completes, Messages Improved uninstalls all temporary Google apps,
+  deletes the downloaded APKs, and refreshes its rotating ACS/Tachygram tokens purely over HTTPS
+  without Google Play Services installed.
 
-Enable RCS in `config.toml`:
+`imsg-server init` enables `[rcs]` automatically (`enabled = true`). You can adjust RCS settings in
+`config.toml`:
 
 ```toml
 [apple]
@@ -207,12 +211,44 @@ enabled = true                 # set to false for RCS-only mode
 [rcs]
 enabled = true
 # rcs_dir = "/var/lib/imsg-server/rcs"
+# bootstrap_dir = "/var/lib/imsg-server/rcs/bootstrap"
 strip_media_metadata = true    # strip EXIF/GPS/XMP/IPTC/COM/video/audio metadata before upload
 sanitize_filenames = true      # replace local filenames with generic ones (photo.jpg, video.mp4)
 send_delivery_receipts = true  # IMDN delivered only; read/displayed receipts are never sent
 ```
 
-Import initial RCS credentials (and optional Scytale E2EE keys) from a provisioned device:
+### Clean-device RCS setup (recommended)
+
+Because Google's proprietary APKs cannot be redistributed inside this repository, stage the 3
+genuine Google-signed ARM32 (`armeabi-v7a`) APKs once on your server. `imsg-server` verifies their
+pinned SHA-256 hashes and serves them only to authenticated paired phones over port 443:
+
+| Filename | Package | Verified XP3800 build | Pinned SHA-256 |
+| --- | --- | --- | --- |
+| `gsf.apk` | `com.google.android.gsf` | `8.0.0` (API 26/27) | `20a2ce3c44305a20c6d6c2d6805152083a15b15c5b1defc81dd64d4167806e69` |
+| `gms.apk` | `com.google.android.gms` | `26.49.31 (040400)` | `85a10559364093015b65fd7664c09bfed3a1295c3f76050356dc6c0e927d4f4c` |
+| `bugle_bootstrap.apk` | `com.google.android.apps.messaging` | `messages.android_20230529_03_RC01` | `a3a63f77f74f4674da77ac279151452ee30ba43e1de767457047373879ea7b9d` |
+
+Stage them from a local folder (or from your own HTTPS mirror):
+
+```sh
+sudo imsg-server -c /var/lib/imsg-server/config.toml rcs-bootstrap import --dir /path/to/apks
+# or:
+sudo imsg-server -c /var/lib/imsg-server/config.toml rcs-bootstrap fetch --base-url https://mirror.example.com/rcs-apks
+# verify:
+sudo imsg-server -c /var/lib/imsg-server/config.toml rcs-bootstrap status
+```
+
+Then on the paired flip phone, open **Messages > Settings > Advanced settings > Modern messaging >
+Set up RCS** and follow the privacy notice wizard. The phone automatically downloads and verifies
+the 3 APKs over TLS, runs headless setup in the background, verifies pure-HTTPS token renewal,
+removes Google Play Services and the temporary APKs, and pushes scrubbed Tachygram credentials to
+`imsg-server`.
+
+### Manual XML credential import (optional)
+
+If you already provisioned RCS externally and want to import credentials (and optional Scytale E2EE
+keys) directly:
 
 ```sh
 python3 scripts/export_bugle_e2ee.py --bugle-db /path/to/bugle_db --out /tmp/e2ee.json
@@ -256,7 +292,7 @@ Everything the server keeps lives next to `config.toml`. Keep these private and 
 | --- | --- |
 | `config.toml` | Settings, renewal lead time, and the hashed tokens of paired phones |
 | `apple/` | Apple device identity, registration, and built-in relay secret/provider state |
-| `rcs/` | Google RCS credentials (`credentials.json`), Scytale E2EE state (`e2ee_state.json`), and group cache (`groups.json`) |
+| `rcs/` | Google RCS credentials (`credentials.json`), Scytale E2EE state (`e2ee_state.json`), group cache (`groups.json`), and staged bootstrap APKs (`bootstrap/`) |
 | `state/` | Per-phone message queues, pending pairing code, and `apple_status.json` |
 | `state/media/` | Attachments (originals, previews and full-size copies), kept 30 days |
 

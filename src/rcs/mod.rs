@@ -7,6 +7,7 @@
 //! RCS message IDs and group GUIDs are namespaced with the `"rcs:"` prefix so Apple iMessage
 //! and Google RCS can coexist in the same `imsg-server` and phone database with zero collisions.
 
+pub mod bootstrap;
 pub mod copper;
 pub mod cpim;
 pub mod creds;

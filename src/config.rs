@@ -64,6 +64,10 @@ pub struct RcsConfig {
     /// Directory storing RCS credentials, group state, and capability cache (default: `<base>/rcs`).
     #[serde(default)]
     pub rcs_dir: Option<PathBuf>,
+    /// Directory storing temporary Google bootstrap APKs served over authenticated HTTPS at
+    /// `/rcs-bootstrap/<name>` for clean phones (default: `<rcs_dir>/bootstrap`).
+    #[serde(default)]
+    pub bootstrap_dir: Option<PathBuf>,
     /// Strip EXIF/GPS/XMP/IPTC/comment metadata from outgoing photos before uploading to Copper FT.
     #[serde(default = "default_true")]
     pub strip_media_metadata: bool,
@@ -80,6 +84,7 @@ impl Default for RcsConfig {
         Self {
             enabled: false,
             rcs_dir: None,
+            bootstrap_dir: None,
             strip_media_metadata: true,
             sanitize_filenames: true,
             send_delivery_receipts: true,
@@ -209,6 +214,14 @@ impl Config {
             .join("rcs")
     }
 
+    /// Directory for temporary Google bootstrap APKs (`[rcs].bootstrap_dir`, defaulting to `<rcs_dir>/bootstrap`).
+    pub fn rcs_bootstrap_dir(&self) -> PathBuf {
+        if let Some(ref d) = self.rcs.bootstrap_dir {
+            return d.clone();
+        }
+        self.rcs_dir().join("bootstrap")
+    }
+
     /// What to type on the phone: `host` for port 443, otherwise `host:port`.
     pub fn phone_address(&self) -> String {
         let port = self
@@ -269,6 +282,12 @@ apple_dir = "{apple}"
 # Automatic phone-number renewal (sends an SMS to Apple's registration gateway).
 [renewal]
 lead_days = {lead_days}
+
+# Google RCS (Tachygram) support. Enable this and stage the 3 verified Google ARM32
+# bootstrap APKs with `imsg-server rcs-bootstrap import --dir <path>` so paired phones
+# can complete one-time background RCS setup and run pure-HTTPS renewals afterwards.
+[rcs]
+enabled = true
 
 # Paired phones are added below by `imsg-server pair`.
 "#,

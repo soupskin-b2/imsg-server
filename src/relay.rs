@@ -364,10 +364,31 @@ impl RelayHub {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.handle_http_conn_with_rcs(stream, peer, None, None).await
+    }
+
+    /// Serves a public HTTP/1.1 connection with optional authenticated `/rcs-bootstrap/*` delivery.
+    pub async fn handle_http_conn_with_rcs<S>(
+        self: Arc<Self>,
+        stream: S,
+        peer: SocketAddr,
+        push_hub: Option<Arc<crate::push::Hub>>,
+        rcs_bootstrap_dir: Option<PathBuf>,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let hub = self;
         let service = service_fn(move |req| {
             let hub = Arc::clone(&hub);
-            async move { Ok::<_, Infallible>(hub.handle_public_request(req, peer).await) }
+            let push_hub = push_hub.clone();
+            let rcs_bootstrap_dir = rcs_bootstrap_dir.clone();
+            async move {
+                Ok::<_, Infallible>(
+                    hub.handle_public_request(req, peer, push_hub, rcs_bootstrap_dir)
+                        .await,
+                )
+            }
         });
 
         Http::new()
@@ -433,9 +454,24 @@ impl RelayHub {
         self: Arc<Self>,
         mut req: Request<Body>,
         peer: SocketAddr,
+        push_hub: Option<Arc<crate::push::Hub>>,
+        rcs_bootstrap_dir: Option<PathBuf>,
     ) -> Response<Body> {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
+        if method == Method::GET && path.starts_with("/rcs-bootstrap/") {
+            let Some(ph) = push_hub.as_ref() else {
+                return empty_response(StatusCode::NOT_FOUND);
+            };
+            let bearer = extract_bearer(&req);
+            return crate::rcs::bootstrap::handle_http_get(
+                &path,
+                bearer,
+                ph,
+                rcs_bootstrap_dir.as_ref(),
+            )
+            .await;
+        }
         match (method, path.as_str()) {
             (Method::GET, "/health") => {
                 Response::builder()

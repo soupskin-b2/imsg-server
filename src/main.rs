@@ -84,6 +84,45 @@ enum Commands {
         #[arg(long)]
         e2ee_json: Option<PathBuf>,
     },
+
+    /// Stage or inspect the temporary Google bootstrap APKs served to paired phones for first-time RCS setup
+    RcsBootstrap {
+        #[command(subcommand)]
+        action: RcsBootstrapAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum RcsBootstrapAction {
+    /// Show which bootstrap APKs are staged and whether their SHA-256 hashes match the pinned builds
+    Status,
+    /// Copy and SHA-256-verify bootstrap APKs from a local directory or explicit paths
+    Import {
+        /// Directory containing gsf.apk, gms.apk (or gms26.apk), and bugle_bootstrap.apk (or bugle23.apk)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Explicit path to Google Services Framework APK (gsf.apk)
+        #[arg(long)]
+        gsf: Option<PathBuf>,
+        /// Explicit path to Google Play Services ARM32 APK (gms.apk)
+        #[arg(long)]
+        gms: Option<PathBuf>,
+        /// Explicit path to Google Messages bootstrap ARM32 APK (bugle_bootstrap.apk)
+        #[arg(long)]
+        bugle: Option<PathBuf>,
+        /// Allow APK hashes other than the default verified XP3800 builds
+        #[arg(long)]
+        allow_unpinned: bool,
+    },
+    /// Download and SHA-256-verify the 3 bootstrap APKs from an HTTPS mirror base URL
+    Fetch {
+        /// Base URL hosting gsf.apk, gms.apk, and bugle_bootstrap.apk
+        #[arg(long)]
+        base_url: String,
+        /// Allow APK hashes other than the default verified XP3800 builds
+        #[arg(long)]
+        allow_unpinned: bool,
+    },
 }
 
 fn now_epoch_ms() -> u64 {
@@ -823,7 +862,7 @@ async fn main() -> Result<()> {
             let cfg = Config::load(&cli.config)?;
             let code = pairing::create(&cfg.state_dir)?;
             println!();
-            println!("On the phone: Messages > Settings > Advanced settings > Apple (iMessage) settings");
+            println!("On the phone: Messages > Settings > Advanced settings > Modern messaging");
             println!();
             println!("  Server:        {}", cfg.phone_address());
             println!("  Pairing code:  {}", pairing::format_code(&code));
@@ -865,6 +904,65 @@ async fn main() -> Result<()> {
                     "  Scytale E2EE: imported identity + signed prekey + {} one-time prekeys",
                     opk_count
                 );
+            }
+        }
+        Commands::RcsBootstrap { action } => {
+            let cfg = Config::load(&cli.config)?;
+            let dir = cfg.rcs_bootstrap_dir();
+            match action {
+                RcsBootstrapAction::Status => {
+                    rcs::bootstrap::print_status(&dir)?;
+                }
+                RcsBootstrapAction::Import {
+                    dir: src_dir,
+                    gsf,
+                    gms,
+                    bugle,
+                    allow_unpinned,
+                } => {
+                    if let Some(sd) = src_dir {
+                        println!("Staging RCS bootstrap APKs into {} ...", dir.display());
+                        rcs::bootstrap::stage_from_dir(&dir, &sd, allow_unpinned)?;
+                    } else if gsf.is_some() || gms.is_some() || bugle.is_some() {
+                        println!("Staging RCS bootstrap APKs into {} ...", dir.display());
+                        for (name, opt_path) in [
+                            ("gsf.apk", gsf),
+                            ("gms.apk", gms),
+                            ("bugle_bootstrap.apk", bugle),
+                        ] {
+                            if let Some(p) = opt_path {
+                                let spec = rcs::bootstrap::lookup_spec(name).unwrap();
+                                let (size, sha) = rcs::bootstrap::stage_single_apk(
+                                    &dir,
+                                    spec,
+                                    &p,
+                                    allow_unpinned,
+                                )?;
+                                println!(
+                                    "  OK  {:20} {:>11} bytes  sha256={}",
+                                    spec.filename,
+                                    size,
+                                    &sha[..16]
+                                );
+                            }
+                        }
+                    } else {
+                        anyhow::bail!(
+                            "pass --dir <folder> or one or more of --gsf / --gms / --bugle"
+                        );
+                    }
+                    println!();
+                    rcs::bootstrap::print_status(&dir)?;
+                }
+                RcsBootstrapAction::Fetch {
+                    base_url,
+                    allow_unpinned,
+                } => {
+                    println!("Fetching RCS bootstrap APKs into {} ...", dir.display());
+                    rcs::bootstrap::fetch_from_base_url(&dir, &base_url, allow_unpinned).await?;
+                    println!();
+                    rcs::bootstrap::print_status(&dir)?;
+                }
             }
         }
     }
