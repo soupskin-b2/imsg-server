@@ -2,6 +2,7 @@ use crate::config::{Config, WakeupConfig};
 use crate::relay::RelayHub;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
+use imsg_core::body::AppBody;
 use imsg_core::media::MediaStore;
 use imsg_core::proto::{
     bye_reason_name, read_frame, read_frame_max, write_frame, Frame, ACK_TIMEOUT_S, BYE_AUTH_FAILED,
@@ -1088,6 +1089,18 @@ where
 
     if send_ok {
         let _ = hub.connect_tx.send(client_id.to_string());
+        // Tell the phone what this server understands beyond the base protocol (phones that
+        // predate SERVER_FEATURES ignore it). It goes through the outbox like any body, so it
+        // arrives after the replay below.
+        if let Ok(features) = AppBody::server_features().encode() {
+            let h = Arc::clone(&hub);
+            let cid = client_id.to_string();
+            tokio::spawn(async move {
+                if let Err(e) = h.deliver(&cid, features).await {
+                    debug!("client '{}': SERVER_FEATURES not queued: {:#}", cid, e);
+                }
+            });
+        }
         let mut resend_failed = false;
         for (seq, body) in reg.pending {
             if out_tx.send(Frame::Msg { seq, body }).await.is_err() {

@@ -8,6 +8,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use imsg_core::apple;
+use imsg_core::body::AppBody;
 use imsg_core::media::MediaStore;
 use imsg_core::rcs::{self, RcsHandle};
 use imsg_core::router;
@@ -360,6 +361,14 @@ pub extern "system" fn Java_com_android_mms_wave_WaveLocalCore_nativeStart(
 
     // Notify subscribed tasks that the local phone client is connected.
     let _ = connect_tx.send(LOCAL_CLIENT_ID.to_string());
+
+    // Tell the phone what this core understands beyond the base protocol (CHECK_TARGETS_FOR).
+    if let Ok(features) = AppBody::server_features().encode() {
+        let features_sink = Arc::clone(&sink);
+        rt.spawn(async move {
+            let _ = features_sink.deliver(LOCAL_CLIENT_ID, features).await;
+        });
+    }
 
     info!(
         "[local-core] started (apple={}, rcs={}, rcs_sleep_poll_s={})",

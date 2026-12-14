@@ -441,7 +441,15 @@ async fn run_echo_backend(
             }
             maybe_msg = incoming_rx.recv() => {
                 let Some(msg) = maybe_msg else { break };
-                match AppBody::decode(&msg.body) {
+                // The echo backend plays iMessage: a target check for other services is skipped.
+                let decoded = match AppBody::decode(&msg.body) {
+                    Ok(b) => match b.for_imessage() {
+                        Some(b) => Ok(b),
+                        None => continue,
+                    },
+                    Err(e) => Err(e),
+                };
+                match decoded {
                     Ok(AppBody::RegInfoReq) => {
                         let info = echo_reg_info(
                             &handle,

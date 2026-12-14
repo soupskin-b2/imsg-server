@@ -29,6 +29,23 @@ pub const BODY_RCS_STATUS: u8 = 0x17;
 pub const BODY_RCS_STATUS_REQ: u8 = 0x18;
 /// Server -> phone: per-provider capability breakdown for CHECK_TARGETS (iMessage vs RCS vs SMS).
 pub const BODY_TARGET_CAPS: u8 = 0x19;
+/// Server -> phone: what this server understands beyond the base protocol (`FEATURE_*` bits).
+/// Sent on every connect; phones that predate it ignore an unknown body.
+pub const BODY_SERVER_FEATURES: u8 = 0x1A;
+/// Phone -> server: CHECK_TARGETS asking only the services in `services` (`SERVICE_*` bits). The
+/// phone sends it only to a server that advertised `FEATURE_CHECK_SERVICES`, and plain
+/// CHECK_TARGETS (every service) otherwise.
+pub const BODY_CHECK_TARGETS_FOR: u8 = 0x1B;
+
+/// CHECK_TARGETS_FOR services.
+pub const SERVICE_IMESSAGE: u8 = 0x01;
+pub const SERVICE_RCS: u8 = 0x02;
+
+/// SERVER_FEATURES bits.
+/// Understands CHECK_TARGETS_FOR.
+pub const FEATURE_CHECK_SERVICES: u32 = 0x01;
+/// Everything this build understands, as advertised in SERVER_FEATURES.
+pub const SUPPORTED_FEATURES: u32 = FEATURE_CHECK_SERVICES;
 
 /// SETUP_STATUS states (server -> phone).
 pub const SETUP_READY: u8 = 0;
@@ -265,6 +282,43 @@ pub enum AppBody {
         rcs: Vec<String>,
         unregistered: Vec<String>,
     },
+    /// Server -> phone: `FEATURE_*` bits this server understands.
+    ServerFeatures { features: u32 },
+    /// Phone -> server: CheckTargets limited to the `SERVICE_*` bits in `services`.
+    CheckTargetsFor {
+        req_id: String,
+        targets: Vec<String>,
+        services: u8,
+    },
+}
+
+impl AppBody {
+    /// The SERVER_FEATURES body this build sends when a phone connects.
+    pub fn server_features() -> Self {
+        AppBody::ServerFeatures {
+            features: SUPPORTED_FEATURES,
+        }
+    }
+
+    /// This body as the iMessage backend should see it: CHECK_TARGETS_FOR becomes plain
+    /// CHECK_TARGETS when it asks for iMessage and `None` (nothing for Apple to do) when it
+    /// doesn't; every other body is unchanged.
+    pub fn for_imessage(self) -> Option<Self> {
+        match self {
+            AppBody::CheckTargetsFor {
+                req_id,
+                targets,
+                services,
+            } => {
+                if services & SERVICE_IMESSAGE != 0 {
+                    Some(AppBody::CheckTargets { req_id, targets })
+                } else {
+                    None
+                }
+            }
+            other => Some(other),
+        }
+    }
 }
 
 fn write_str(buf: &mut Vec<u8>, s: &str) -> Result<()> {
@@ -687,6 +741,20 @@ impl AppBody {
                 write_str_list(&mut buf, rcs)?;
                 write_str_list(&mut buf, unregistered)?;
             }
+            AppBody::ServerFeatures { features } => {
+                buf.push(BODY_SERVER_FEATURES);
+                buf.extend_from_slice(&features.to_be_bytes());
+            }
+            AppBody::CheckTargetsFor {
+                req_id,
+                targets,
+                services,
+            } => {
+                buf.push(BODY_CHECK_TARGETS_FOR);
+                write_str(&mut buf, req_id)?;
+                write_str_list(&mut buf, targets)?;
+                buf.push(*services);
+            }
         }
         Ok(buf)
     }
@@ -871,6 +939,14 @@ impl AppBody {
                 imessage: c.read_str_list()?,
                 rcs: c.read_str_list()?,
                 unregistered: c.read_str_list()?,
+            },
+            BODY_SERVER_FEATURES => AppBody::ServerFeatures {
+                features: c.read_u32()?,
+            },
+            BODY_CHECK_TARGETS_FOR => AppBody::CheckTargetsFor {
+                req_id: c.read_str()?,
+                targets: c.read_str_list()?,
+                services: c.read_u8()?,
             },
             other => bail!("unknown body kind 0x{:02x}", other),
         };
@@ -1062,6 +1138,12 @@ mod tests {
                 rcs: vec!["tel:+15553334444".into()],
                 unregistered: vec!["tel:+15550000000".into()],
             },
+            AppBody::server_features(),
+            AppBody::CheckTargetsFor {
+                req_id: "q-3".into(),
+                targets: vec!["tel:+15551112222".into()],
+                services: SERVICE_RCS,
+            },
         ];
 
         for body in cases {
@@ -1069,5 +1151,43 @@ mod tests {
             let decoded = AppBody::decode(&encoded).unwrap();
             assert_eq!(body, decoded);
         }
+    }
+
+    /// The same bytes the phone's Body.java writes (rcs_routing_test.py in wave_packages).
+    #[test]
+    fn service_scoped_target_checks() {
+        let scoped = AppBody::CheckTargetsFor {
+            req_id: "q".into(),
+            targets: vec!["t".into()],
+            services: SERVICE_RCS,
+        };
+        assert_eq!(
+            scoped.encode().unwrap(),
+            vec![0x1b, 0x00, 0x01, b'q', 0x00, 0x01, 0x00, 0x01, b't', SERVICE_RCS]
+        );
+        assert_eq!(
+            AppBody::server_features().encode().unwrap(),
+            vec![BODY_SERVER_FEATURES, 0, 0, 0, FEATURE_CHECK_SERVICES as u8]
+        );
+
+        // Apple sees a check only when it is asked for, as plain CHECK_TARGETS.
+        assert_eq!(scoped.clone().for_imessage(), None);
+        let both = AppBody::CheckTargetsFor {
+            req_id: "q".into(),
+            targets: vec!["t".into()],
+            services: SERVICE_IMESSAGE | SERVICE_RCS,
+        };
+        assert_eq!(
+            both.for_imessage(),
+            Some(AppBody::CheckTargets {
+                req_id: "q".into(),
+                targets: vec!["t".into()],
+            })
+        );
+        let plain = AppBody::CheckTargets {
+            req_id: "q".into(),
+            targets: vec!["t".into()],
+        };
+        assert_eq!(plain.clone().for_imessage(), Some(plain));
     }
 }

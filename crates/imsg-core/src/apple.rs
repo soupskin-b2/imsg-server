@@ -570,6 +570,8 @@ pub async fn run_apple_with_control(
                         continue;
                     }
                 };
+                // A target check that doesn't ask for iMessage isn't Apple's to answer.
+                let Some(body) = body.for_imessage() else { continue };
                 let client = msg.client_id.as_str();
                 match body {
                     AppBody::RegInfoReq => {
@@ -1567,6 +1569,8 @@ async fn bridge_session(
                         continue;
                     }
                 };
+                // A target check that doesn't ask for iMessage isn't Apple's to answer.
+                let Some(body) = body.for_imessage() else { continue };
 
                 match body {
                     AppBody::RegInfoReq => {

@@ -7,7 +7,8 @@
 //! - Dual-provider (both Apple iMessage and Google RCS active simultaneously on one phone socket)
 
 use crate::body::{
-    AppBody, REG_STATE_NEEDS_PHONE, REG_STATE_OK, SETUP_NEED_SIM, SETUP_READY,
+    AppBody, REG_STATE_NEEDS_PHONE, REG_STATE_OK, SERVICE_IMESSAGE, SERVICE_RCS, SETUP_NEED_SIM,
+    SETUP_READY,
 };
 use crate::rcs::{self, RcsHandle};
 use crate::sink::{IncomingClientMsg, MessageSink};
@@ -111,9 +112,40 @@ pub async fn run_router(
                     }
 
                     // --- Capability checks ---
-                    AppBody::CheckTargets { req_id, targets } => {
-                        if let Some(ref atx) = apple_tx {
-                            let _ = atx.send(msg).await;
+                    // Plain CHECK_TARGETS (older phones) asks every provider; CHECK_TARGETS_FOR
+                    // asks only the services the phone sends with, so turning "Send with
+                    // iMessage" off keeps its contacts' numbers away from Apple.
+                    AppBody::CheckTargets { .. } | AppBody::CheckTargetsFor { .. } => {
+                        let (req_id, targets, services) = match body {
+                            AppBody::CheckTargetsFor { req_id, targets, services } => (req_id, targets, services),
+                            AppBody::CheckTargets { req_id, targets } => {
+                                (req_id, targets, SERVICE_IMESSAGE | SERVICE_RCS)
+                            }
+                            _ => unreachable!(),
+                        };
+                        if services & SERVICE_IMESSAGE != 0 {
+                            if let Some(ref atx) = apple_tx {
+                                match (AppBody::CheckTargets {
+                                    req_id: req_id.clone(),
+                                    targets: targets.clone(),
+                                })
+                                .encode()
+                                {
+                                    Ok(encoded) => {
+                                        let _ = atx
+                                            .send(IncomingClientMsg {
+                                                client_id: msg.client_id.clone(),
+                                                seq: msg.seq,
+                                                body: encoded,
+                                            })
+                                            .await;
+                                    }
+                                    Err(e) => warn!("[router] encode CHECK_TARGETS failed: {:#}", e),
+                                }
+                            }
+                        }
+                        if services & SERVICE_RCS == 0 {
+                            continue;
                         }
                         if let Some(ref rcs_h) = rcs {
                             let rcs_c = rcs_h.clone();
