@@ -937,6 +937,7 @@ impl MediaStore {
                 let out = out_with("jpg");
                 self.ffmpeg(vec![
                     "-i".into(), src.to_string_lossy().into_owned(), "-frames:v".into(), "1".into(),
+                    "-map_metadata".into(), "-1".into(),
                     "-pix_fmt".into(), "yuvj420p".into(), "-q:v".into(), "3".into(),
                     out.to_string_lossy().into_owned(),
                 ])
@@ -960,6 +961,62 @@ impl MediaStore {
         };
         let uti = uti_for_mime(&mime).to_string();
         Ok(Outgoing { path, name, mime, uti, voice: false })
+    }
+
+    /// Generates a small EXIF-free JPEG thumbnail (max 240 px) for an outgoing image or video
+    /// when `ffmpeg` is available. Returns `None` for non-visual media or if `ffmpeg` is absent.
+    pub async fn make_thumbnail_jpeg(&self, path: &Path, mime: &str) -> Option<Vec<u8>> {
+        let m = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
+        if !(m.starts_with("image/") || m.starts_with("video/")) {
+            return None;
+        }
+        let tmp = std::env::temp_dir().join(format!("imsg-thumb-{}.jpg", Uuid::new_v4()));
+        let args = vec![
+            "-i".into(),
+            path.to_string_lossy().into_owned(),
+            "-frames:v".into(),
+            "1".into(),
+            "-map_metadata".into(),
+            "-1".into(),
+            "-vf".into(),
+            "scale='min(240,iw)':'min(240,ih)':force_original_aspect_ratio=decrease".into(),
+            "-pix_fmt".into(),
+            "yuvj420p".into(),
+            "-q:v".into(),
+            "7".into(),
+            tmp.to_string_lossy().into_owned(),
+        ];
+        let res = self.ffmpeg(args).await;
+        let bytes = if res.is_ok() { fs::read(&tmp).ok() } else { None };
+        let _ = fs::remove_file(&tmp);
+        bytes.filter(|b| !b.is_empty())
+    }
+
+    /// Losslessly remuxes passthrough MP4/M4A/MP3 audio files with `-map_metadata -1` to strip
+    /// ID3/QuickTime tags when `ffmpeg` is available. Returns `None` if not applicable or failed.
+    pub async fn strip_passthrough_audio_metadata(&self, path: &Path, mime: &str) -> Option<PathBuf> {
+        let m = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
+        let ext = match m.as_str() {
+            "audio/mp4" | "audio/m4a" => "m4a",
+            "audio/mpeg" => "mp3",
+            _ => return None,
+        };
+        let out = path.with_extension(format!("clean.{}", ext));
+        let args = vec![
+            "-i".into(),
+            path.to_string_lossy().into_owned(),
+            "-c".into(),
+            "copy".into(),
+            "-map_metadata".into(),
+            "-1".into(),
+            out.to_string_lossy().into_owned(),
+        ];
+        if self.ffmpeg(args).await.is_ok() && out.is_file() {
+            Some(out)
+        } else {
+            let _ = fs::remove_file(&out);
+            None
+        }
     }
 
     /// Deletes upload `id` and anything converted from it.
@@ -1051,6 +1108,7 @@ fn video_args(
     vec![
         "-i".into(), input.to_string_lossy().into_owned(),
         "-map".into(), "0:v:0".into(), "-map".into(), "0:a:0?".into(),
+        "-map_metadata".into(), "-1".into(),
         "-vf".into(), vf,
         "-fpsmax".into(), "30".into(),
         "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(),
@@ -1077,7 +1135,8 @@ fn voice_args(input: &Path, out: &Path) -> Vec<String> {
 fn audio_args(input: &Path, out: &Path, rate: &str) -> Vec<String> {
     vec![
         "-i".into(), input.to_string_lossy().into_owned(),
-        "-vn".into(), "-c:a".into(), "aac".into(), "-b:a".into(), rate.into(),
+        "-vn".into(), "-map_metadata".into(), "-1".into(),
+        "-c:a".into(), "aac".into(), "-b:a".into(), rate.into(),
         "-movflags".into(), "+faststart".into(),
         out.to_string_lossy().into_owned(),
     ]

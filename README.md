@@ -175,6 +175,79 @@ WantedBy=multi-user.target
 sudo systemctl enable --now imsg-server
 ```
 
+## Google RCS (Tachygram)
+
+`imsg-server` also includes an optional Google RCS provider backend that shares the same TLS push
+connection and binary protocol with Messages Improved. You can run Apple-only (default), RCS-only,
+or both Apple iMessage and Google RCS simultaneously (Messages Improved prefers iMessage when a
+recipient supports both, falls back to RCS for RCS-capable numbers, and uses carrier SMS/MMS
+otherwise).
+
+Supported RCS features:
+
+- **1:1 and group chats** (Tachygram `Messaging` + `Group` RPCs, member changes and renames).
+- **Rich media** via Copper HTTP File Transfer (photos, videos, audio, files, and automatic
+  EXIF-free thumbnails when `ffmpeg` is installed), using the same `MediaStore` preview/full-size
+  pipeline as iMessage.
+- **Reactions / tapbacks** (standard tapbacks and custom emoji, add and remove), **inline replies**,
+  **message edits**, **unsends / revokes** (`RevokeMessagesById`), and **RFC 3862 `message/cpim`**
+  unwrapping for iOS 18+ and carrier RCS interop.
+- **Scytale (Signal Protocol v3) E2EE** (`X3DH` + `Double Ratchet` + `MediaDecryptor`) when the
+  device's Scytale identity and prekeys are imported from `bugle_db`.
+- **Credential sync**: Messages Improved automatically scrubs and syncs fresh Tachygram/Copper
+  credentials over the authenticated TLS link (and you can trigger a sync from the **RCS** row in
+  Settings).
+
+Enable RCS in `config.toml`:
+
+```toml
+[apple]
+enabled = true                 # set to false for RCS-only mode
+
+[rcs]
+enabled = true
+# rcs_dir = "/var/lib/imsg-server/rcs"
+strip_media_metadata = true    # strip EXIF/GPS/XMP/IPTC/COM/video/audio metadata before upload
+sanitize_filenames = true      # replace local filenames with generic ones (photo.jpg, video.mp4)
+send_delivery_receipts = true  # IMDN delivered only; read/displayed receipts are never sent
+```
+
+Import initial RCS credentials (and optional Scytale E2EE keys) from a provisioned device:
+
+```sh
+python3 scripts/export_bugle_e2ee.py --bugle-db /path/to/bugle_db --out /tmp/e2ee.json
+sudo imsg-server -c /var/lib/imsg-server/config.toml rcs-import \
+    --xml /path/to/provisioning_engine_state_cache.xml \
+    --e2ee-json /tmp/e2ee.json
+rm -f /tmp/e2ee.json
+```
+
+### RCS Privacy Protections
+
+When communicating with Google's Tachygram and Copper HTTP FT endpoints, `imsg-server` sends only
+what is strictly necessary for message delivery:
+
+- **Metadata stripping (default on):** outgoing JPEG and PNG images have all `APP1..APP15`
+  (EXIF, GPS coordinates, camera serials, XMP, IPTC, ICC, embedded thumbnails) and `COM` comments
+  stripped losslessly in pure Rust; video and audio pipelines pass `-map_metadata -1` to `ffmpeg`.
+- **Filename sanitization (default on):** local filenames (which often contain capture timestamps
+  or device models) are replaced with generic extension-matched names (`photo.jpg`, `video.mp4`,
+  `audio.m4a`, `document.pdf`) before upload.
+- **Zero read receipts or typing indicators:** `imsg-server` never sends IMDN `displayed` (read)
+  receipts or `im-iscomposing` typing indicators. Delivery receipts (`delivered`) can also be
+  disabled with `send_delivery_receipts = false`.
+- **Host-scoped credentials:** Google Tachyon `Authorization: Bearer` tokens and gRPC headers are
+  strictly restricted to `*.googleapis.com` HTTPS hosts and are never sent to third-party or
+  carrier file-transfer servers.
+- **Scrubbed phone credential sync:** Messages Improved strips IMSI, IMEI, ICCID, SIP digest
+  secrets, and carrier IMS fields before pushing only the 6 minimal Tachygram/Copper fields over
+  TLS.
+- **Zero telemetry or contact-book scraping:** no Clearcut analytics, Phenotype flags, SafeUrl
+  link checks, spam reporting, or unsolicited bulk contact lookups are ever performed; only the
+  recipient of an opened thread is checked on demand.
+- **Log redaction:** phone numbers are redacted to their last 4 digits (`***0316`) and tokens,
+  keys, and message contents are never logged.
+
 ## Files
 
 Everything the server keeps lives next to `config.toml`. Keep these private and back them up:
@@ -183,6 +256,7 @@ Everything the server keeps lives next to `config.toml`. Keep these private and 
 | --- | --- |
 | `config.toml` | Settings, renewal lead time, and the hashed tokens of paired phones |
 | `apple/` | Apple device identity, registration, and built-in relay secret/provider state |
+| `rcs/` | Google RCS credentials (`credentials.json`), Scytale E2EE state (`e2ee_state.json`), and group cache (`groups.json`) |
 | `state/` | Per-phone message queues, pending pairing code, and `apple_status.json` |
 | `state/media/` | Attachments (originals, previews and full-size copies), kept 30 days |
 

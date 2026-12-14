@@ -70,8 +70,9 @@ fn now_epoch_ms() -> u64 {
 pub fn enable_keepalive(stream: &tokio::net::TcpStream, peer: SocketAddr) {
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(KEEPALIVE_IDLE)
-        .with_interval(KEEPALIVE_INTERVAL)
-        .with_retries(KEEPALIVE_RETRIES);
+        .with_interval(KEEPALIVE_INTERVAL);
+    #[cfg(not(windows))]
+    let keepalive = keepalive.with_retries(KEEPALIVE_RETRIES);
     if let Err(e) = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive) {
         warn!("relay connection {}: could not enable TCP keepalive: {}", peer, e);
     }

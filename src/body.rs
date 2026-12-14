@@ -21,6 +21,14 @@ pub const BODY_UNSEND: u8 = 0x12;
 pub const BODY_GROUP_EVENT: u8 = 0x13;
 pub const BODY_SEND_EDIT: u8 = 0x14;
 pub const BODY_SEND_UNSEND: u8 = 0x15;
+/// Phone -> server: JSON bundle of Google RCS (Tachygram) credentials from the phone's provisioning.
+pub const BODY_RCS_CREDS: u8 = 0x16;
+/// Server -> phone: Google RCS connection and credential expiry status.
+pub const BODY_RCS_STATUS: u8 = 0x17;
+/// Phone -> server: request current Google RCS status.
+pub const BODY_RCS_STATUS_REQ: u8 = 0x18;
+/// Server -> phone: per-provider capability breakdown for CHECK_TARGETS (iMessage vs RCS vs SMS).
+pub const BODY_TARGET_CAPS: u8 = 0x19;
 
 /// SETUP_STATUS states (server -> phone).
 pub const SETUP_READY: u8 = 0;
@@ -235,6 +243,27 @@ pub enum AppBody {
         name: String,
         /// GROUP_PARTICIPANTS: the members after the change.
         new_participants: Vec<String>,
+    },
+    /// Phone -> server: refreshed Google RCS (Tachygram) provisioning credentials JSON.
+    RcsCreds {
+        json: String,
+    },
+    /// Server -> phone: Google RCS connection and credential expiry status.
+    RcsStatus {
+        connected: bool,
+        msisdn: String,
+        expires_at_ms: u64,
+        state: u8,
+        detail: String,
+    },
+    /// Phone -> server: request current Google RCS status.
+    RcsStatusReq,
+    /// Server -> phone: per-provider reachability for CHECK_TARGETS (sent alongside TargetStatus).
+    TargetCaps {
+        req_id: String,
+        imessage: Vec<String>,
+        rcs: Vec<String>,
+        unregistered: Vec<String>,
     },
 }
 
@@ -625,6 +654,39 @@ impl AppBody {
                 write_str(&mut buf, name)?;
                 write_str_list(&mut buf, new_participants)?;
             }
+            AppBody::RcsCreds { json } => {
+                buf.push(BODY_RCS_CREDS);
+                write_text(&mut buf, json)?;
+            }
+            AppBody::RcsStatus {
+                connected,
+                msisdn,
+                expires_at_ms,
+                state,
+                detail,
+            } => {
+                buf.push(BODY_RCS_STATUS);
+                write_bool(&mut buf, *connected);
+                write_str(&mut buf, msisdn)?;
+                buf.extend_from_slice(&expires_at_ms.to_be_bytes());
+                buf.push(*state);
+                write_str(&mut buf, detail)?;
+            }
+            AppBody::RcsStatusReq => {
+                buf.push(BODY_RCS_STATUS_REQ);
+            }
+            AppBody::TargetCaps {
+                req_id,
+                imessage,
+                rcs,
+                unregistered,
+            } => {
+                buf.push(BODY_TARGET_CAPS);
+                write_str(&mut buf, req_id)?;
+                write_str_list(&mut buf, imessage)?;
+                write_str_list(&mut buf, rcs)?;
+                write_str_list(&mut buf, unregistered)?;
+            }
         }
         Ok(buf)
     }
@@ -792,6 +854,23 @@ impl AppBody {
                 event: c.read_u8()?,
                 name: c.read_str()?,
                 new_participants: c.read_str_list()?,
+            },
+            BODY_RCS_CREDS => AppBody::RcsCreds {
+                json: c.read_text()?,
+            },
+            BODY_RCS_STATUS => AppBody::RcsStatus {
+                connected: c.read_bool()?,
+                msisdn: c.read_str()?,
+                expires_at_ms: c.read_u64()?,
+                state: c.read_u8()?,
+                detail: c.read_str()?,
+            },
+            BODY_RCS_STATUS_REQ => AppBody::RcsStatusReq,
+            BODY_TARGET_CAPS => AppBody::TargetCaps {
+                req_id: c.read_str()?,
+                imessage: c.read_str_list()?,
+                rcs: c.read_str_list()?,
+                unregistered: c.read_str_list()?,
             },
             other => bail!("unknown body kind 0x{:02x}", other),
         };
@@ -965,6 +1044,23 @@ mod tests {
                     "tel:+15550001111".into(),
                     "mailto:sam@icloud.com".into(),
                 ],
+            },
+            AppBody::RcsCreds {
+                json: "{\"msisdn\":\"+16027180316\"}".into(),
+            },
+            AppBody::RcsStatus {
+                connected: true,
+                msisdn: "+16027180316".into(),
+                expires_at_ms: 1_800_000_000_000,
+                state: REG_STATE_OK,
+                detail: "Connected".into(),
+            },
+            AppBody::RcsStatusReq,
+            AppBody::TargetCaps {
+                req_id: "q-2".into(),
+                imessage: vec!["tel:+15551112222".into()],
+                rcs: vec!["tel:+15553334444".into()],
+                unregistered: vec!["tel:+15550000000".into()],
             },
         ];
 

@@ -15,6 +15,10 @@ pub struct Config {
     pub key_path: PathBuf,
     pub state_dir: PathBuf,
     pub apple_dir: PathBuf,
+    #[serde(default)]
+    pub apple: AppleConfig,
+    #[serde(default)]
+    pub rcs: RcsConfig,
     #[serde(default = "default_true")]
     pub tls12_fallback: bool,
     #[serde(default)]
@@ -37,6 +41,50 @@ pub struct Config {
 
 fn default_true() -> bool {
     true
+}
+
+/// Apple iMessage provider settings (`[apple]`). Enabled by default for backwards compatibility.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for AppleConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+/// Google RCS (Tachygram) provider settings (`[rcs]`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct RcsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Directory storing RCS credentials, group state, and capability cache (default: `<base>/rcs`).
+    #[serde(default)]
+    pub rcs_dir: Option<PathBuf>,
+    /// Strip EXIF/GPS/XMP/IPTC/comment metadata from outgoing photos before uploading to Copper FT.
+    #[serde(default = "default_true")]
+    pub strip_media_metadata: bool,
+    /// Replace revealing local filenames with generic ones (`photo.jpg`, `video.mp4`) on Copper FT.
+    #[serde(default = "default_true")]
+    pub sanitize_filenames: bool,
+    /// Send IMDN `delivered` receipts for incoming messages (read/displayed receipts are NEVER sent).
+    #[serde(default = "default_true")]
+    pub send_delivery_receipts: bool,
+}
+
+impl Default for RcsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rcs_dir: None,
+            strip_media_metadata: true,
+            sanitize_filenames: true,
+            send_delivery_receipts: true,
+        }
+    }
 }
 
 /// Kept only so older config.toml files still parse cleanly when upgrading to the built-in relay.
@@ -147,6 +195,18 @@ impl Config {
         }
         cfg.path = path.to_path_buf();
         Ok(cfg)
+    }
+
+    /// Directory for RCS credentials and state (`[rcs].rcs_dir`, defaulting to `rcs` next to `state_dir`).
+    pub fn rcs_dir(&self) -> PathBuf {
+        if let Some(ref d) = self.rcs.rcs_dir {
+            return d.clone();
+        }
+        self.state_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("rcs")
     }
 
     /// What to type on the phone: `host` for port 443, otherwise `host:port`.

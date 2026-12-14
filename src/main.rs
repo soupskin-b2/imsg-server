@@ -6,7 +6,9 @@ mod media;
 mod pairing;
 mod proto;
 mod push;
+mod rcs;
 mod relay;
+mod router;
 mod state;
 
 use crate::body::{
@@ -71,6 +73,16 @@ enum Commands {
         /// Test mode: don't connect to Apple; simulate setup and echo messages back
         #[arg(long)]
         no_apple: bool,
+    },
+
+    /// Import Google RCS (Tachygram) provisioning credentials from Google Messages XML into rcs_dir
+    RcsImport {
+        /// Path to provisioning_engine_state_cache_*.xml or bugle.xml
+        #[arg(long)]
+        xml: PathBuf,
+        /// Optional path to exported Scytale E2EE key bundle JSON (identity + prekeys from bugle_db)
+        #[arg(long)]
+        e2ee_json: Option<PathBuf>,
     },
 }
 
@@ -634,7 +646,7 @@ async fn run_server(cfg: Config, no_apple: bool) -> Result<()> {
     }
 
     let (incoming_tx, incoming_rx) = mpsc::channel::<IncomingClientMsg>(256);
-    if no_apple {
+    if no_apple && !cfg.rcs.enabled {
         let echo_hub = Arc::clone(&hub);
         let echo_relay = Arc::clone(&relay);
         let echo_cfg = cfg.clone();
@@ -642,13 +654,48 @@ async fn run_server(cfg: Config, no_apple: bool) -> Result<()> {
             run_echo_backend(echo_cfg, echo_hub, echo_relay, incoming_rx).await;
         });
         push::run_listeners(&cfg, hub, relay, incoming_tx).await
-    } else {
+    } else if !cfg.rcs.enabled {
         let apple_hub = Arc::clone(&hub);
         let apple_relay = Arc::clone(&relay);
         let push_fut = push::run_listeners(&cfg, hub, relay, incoming_tx);
         let apple_fut = apple::run_apple(&cfg, apple_hub, apple_relay, internal_relay, incoming_rx);
         tokio::try_join!(push_fut, apple_fut)?;
         Ok(())
+    } else {
+        // Multi-provider mode: Google RCS enabled (optionally alongside Apple iMessage).
+        let (rcs_handle, rcs_reload_rx) = rcs::RcsHandle::new(&cfg, Arc::clone(&hub))?;
+        let rcs_handle_for_loop = rcs_handle.clone();
+        tokio::spawn(async move {
+            if let Err(e) = rcs::run_rcs(rcs_handle_for_loop, rcs_reload_rx).await {
+                warn!("[rcs] backend exited with error: {:#}", e);
+            }
+        });
+
+        let apple_enabled = cfg.apple.enabled && !no_apple;
+        let apple_tx = if apple_enabled {
+            let (atx, arx) = mpsc::channel::<IncomingClientMsg>(256);
+            let apple_cfg = cfg.clone();
+            let apple_hub = Arc::clone(&hub);
+            let apple_relay = Arc::clone(&relay);
+            tokio::spawn(async move {
+                if let Err(e) =
+                    apple::run_apple(&apple_cfg, apple_hub, apple_relay, internal_relay, arx).await
+                {
+                    warn!("[apple] backend exited with error: {:#}", e);
+                }
+            });
+            Some(atx)
+        } else {
+            info!("Apple iMessage backend disabled; running Google RCS provider");
+            None
+        };
+
+        let router_hub = Arc::clone(&hub);
+        tokio::spawn(async move {
+            router::run_router(router_hub, apple_tx, Some(rcs_handle), incoming_rx).await;
+        });
+
+        push::run_listeners(&cfg, hub, relay, incoming_tx).await
     }
 }
 
@@ -793,6 +840,32 @@ async fn main() -> Result<()> {
         Commands::Run { no_apple } => {
             let cfg = Config::load(&cli.config)?;
             run_server(cfg, no_apple).await?;
+        }
+        Commands::RcsImport { xml, e2ee_json } => {
+            let cfg = Config::load(&cli.config)?;
+            let creds = rcs::creds::RcsCredentials::import_from_xml(&xml)?;
+            let rcs_dir = cfg.rcs_dir();
+            creds.save(&rcs_dir)?;
+            println!(
+                "Imported RCS credentials for {} into {}",
+                rcs::privacy::redact_phone(&creds.msisdn),
+                rcs::creds::RcsCredentials::file_path(&rcs_dir).display()
+            );
+            println!("  Tachyon URL: {}", creds.tachyon_url);
+            println!("  Copper FT:   {}", creds.ft_url);
+            println!("  Valid until: {} ms", creds.valid_until_ms);
+            if let Some(ep) = e2ee_json {
+                let raw = std::fs::read_to_string(&ep)?;
+                let bundle: rcs::e2ee::E2eeKeyBundleImport = serde_json::from_str(&raw)?;
+                let mut store = rcs::e2ee::E2eeStore::load(&rcs_dir).unwrap_or_default();
+                let opk_count = bundle.one_time_prekeys.len();
+                store.import_bundle(bundle)?;
+                store.save(&rcs_dir)?;
+                println!(
+                    "  Scytale E2EE: imported identity + signed prekey + {} one-time prekeys",
+                    opk_count
+                );
+            }
         }
     }
 
